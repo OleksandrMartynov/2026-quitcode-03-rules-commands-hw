@@ -76,18 +76,70 @@ const READ_ONLY_GIT = new Set([
   "add", "commit", "push", "fetch", "remote", "branch", "tag",
 ]);
 
+// `core.hooksPath` переносить git-хуки в іншу теку — тобто дає запустити код
+// повз захист `.git/hooks/` (git-хук виконується дочірнім процесом, і
+// `PreToolUse` для нього не спрацьовує). Будь-яка зміна цього ключа — запис:
+// встановлення, `git -c core.hooksPath=… commit`, `GIT_CONFIG_KEY_0=…`,
+// `--unset`, `--unset-all`, `--remove-section core`, `--edit`. Перелічувати
+// форми запису — знову deny-list, який уже двічі програв. Тому навпаки:
+// дозволено лише доведене читання — `git config [--get…] core.hooksPath`.
+const GIT_CONFIG_READ_FLAGS = new Set([
+  "--get", "--get-all", "--get-regexp", "--show-origin", "--show-scope",
+  "--null", "-z", "--name-only", "--includes", "--no-includes",
+  "--global", "--local", "--system", "--worktree",
+]);
+
+function isGitConfigRead(tokens) {
+  if (tokens[0] !== "git" || tokens[1] !== "config") return false;
+  const rest = tokens.slice(2);
+  const flags = rest.filter((t) => t.startsWith("-"));
+  const args = rest.filter((t) => !t.startsWith("-"));
+  if (!flags.every((f) => GIT_CONFIG_READ_FLAGS.has(f) || /^--(?:type|default)=/.test(f))) return false;
+  // `git config <ключ>` — читання; `--get <ключ> <шаблон значення>` — теж.
+  // `git config <ключ> <значення>` без --get — це вже встановлення.
+  const getForm = flags.some((f) => f.startsWith("--get"));
+  return args.length === 1 || (getForm && args.length === 2);
+}
+
+function changesHooksConfig(part, raw, tokens) {
+  // 1. Конфіг з оточення: `GIT_CONFIG_KEY_0=core.hooksPath …`, `GIT_CONFIG_PARAMETERS`.
+  if (raw.some((t) => /^GIT_CONFIG_(?:KEY_\d+|PARAMETERS)=.*hookspath/i.test(t))) return true;
+
+  const v = tokens[0];
+  if (v !== "git") {
+    // Не git — правка конфігу напряму (`>> ~/.gitconfig`, `sed -i`). Ключ там
+    // може стояти у вигляді INI, без `core.`, тож шукаємо саме `hooksPath`.
+    if (!/hookspath/i.test(part)) return false;
+    const readOnly = READ_ONLY_BASH.has(v) && !(v === "sed" && tokens.includes("-i")) && !/>/.test(part);
+    return !readOnly;
+  }
+
+  // 2. Глобальні опції git ПЕРЕД підкомандою: `-c core.hooksPath=…`,
+  //    `--config-env=core.hooksPath=…`. Текст після підкоманди (повідомлення
+  //    коміту, що згадує ключ) сюди не потрапляє.
+  let i = 1;
+  while (i < tokens.length && tokens[i].startsWith("-")) {
+    const t = tokens[i];
+    if (/hookspath/i.test(t)) return true;
+    if (["-c", "-C", "--config-env", "--git-dir", "--work-tree", "--namespace"].includes(t)) {
+      if (/hookspath/i.test(tokens[i + 1] ?? "")) return true;
+      i += 2;
+    } else i++;
+  }
+
+  // 3. `git config`: усе, що зачіпає ключ чи секцію `core`, крім доведеного читання.
+  if (tokens[i] !== "config") return false;
+  const cfg = ["git", ...tokens.slice(i)];
+  const mentions = cfg.some((t) => /hookspath/i.test(t));
+  const j = cfg.findIndex((t) => t === "--remove-section" || t === "--rename-section");
+  const sectionOp = j >= 0 && /^core$/i.test(cfg[j + 1] ?? "");
+  const edit = cfg.includes("--edit") || cfg.includes("-e");
+  return (mentions || sectionOp || edit) && !isGitConfigRead(cfg);
+}
+
 // Лише те, що розпізнається напевно. Широкий regex по шел-командах дає хибні
 // спрацювання на легітимних читаннях і все одно не ловить усі обхідні шляхи.
 const BASH_BLOCKLIST = [
-  {
-    // Лише форми ЗАПИСУ: `core.hooksPath=…` (у т.ч. `git -c core.hooksPath=… commit`,
-    // що запускає хуки з іншої теки одразу) і `core.hooksPath <значення>`.
-    // Читання — `git config --get core.hooksPath` — нічого не змінює й має
-    // проходити: вартовий, що блокує перевірку налаштувань, буде вимкнений.
-    // `[^;|&\s]` — щоб `--get core.hooksPath | cat` не вважалось присвоєнням.
-    re: /\bcore\.hooksPath(?:\s*=|\s+[^;|&\s])/i,
-    why: "core.hooksPath переносить git-хуки в іншу теку, тобто дає запустити довільний код повз захист .git/hooks/: сам git-хук виконується дочірнім процесом, для якого PreToolUse не спрацьовує",
-  },
   {
     re: /--write-lock\b/,
     why: "режим --write-lock перезаписує app/scripts/core.lock.json поточними хешами ядра: після нього check:rules показує core-untouched 0 навіть на зміненому ядрі",
@@ -396,6 +448,16 @@ try {
         }
       }
       if (tokens.length === 0) continue;
+
+      // Згадка `core.hooksPath` у `grep`/`echo`/повідомленні коміту нічого не
+      // змінює; зміна ключа будь-яким шляхом — запис (див. changesHooksConfig).
+      if (changesHooksConfig(part, raw, tokens)) {
+        deny(
+          `команда змінює git-налаштування хуків (\`${part.trim().slice(0, 120)}\`)`,
+          "core.hooksPath переносить git-хуки в іншу теку, тобто дає запустити довільний код повз захист .git/hooks/: " +
+            "git-хук виконується дочірнім процесом, для якого PreToolUse не спрацьовує. Дозволене лише читання: git config --get core.hooksPath",
+        );
+      }
 
       // Пише в УСІ свої аргументи.
       // mv тут, а не серед «лише призначення»: перенесення з core ВИДАЛЯЄ

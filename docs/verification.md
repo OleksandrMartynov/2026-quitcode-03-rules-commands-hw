@@ -289,14 +289,8 @@ grep -v '^@AGENTS\.md$' CLAUDE.md.bak > CLAUDE.md   # решта файлу бе
   **два** тести на це: «форматує повідомлення без email і телефону» та «у тілі
   запиту немає email і телефону ліда». У тілі лише `name`, `source`, `budgetUsd`.
 - **Секрети:** `requiredEnv: ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]` — лише
-  імена. Пошук значень у продакшн-модулі порожній:
-
-  ```bash
-  grep -nE "(xox[abp]-|sk-|ghp_|bot[0-9]{6,}:|Bearer [A-Za-z0-9])" \
-    app/src/integrations/telegram-notify.ts        # порожньо
-  ```
-
-  А от у тесті збіг **є**, і спершу я написав тут «нічого» — не перевіривши:
+  імена. У продакшн-модулі токена немає, а в тесті він **є** — і спершу я
+  написав тут «нічого», не перевіривши:
 
   ```
   app/src/integrations/telegram-notify.test.ts:62
@@ -305,30 +299,37 @@ grep -v '^@AGENTS\.md$' CLAUDE.md.bak > CLAUDE.md   # решта файлу бе
 
   Це фікстура, і вона мусить виглядати як справжній токен: тест доводить, що
   саме така форма не потрапляє в повернений `Result`. Прибрати збіг, зробивши
-  фікстуру несхожою на токен, означало б вихолостити тест.
+  фікстуру несхожою на токен, означало б вихолостити тест. Тому критерій не
+  «греп порожній», а **кожен збіг пояснений**, і перевіряє це один скрипт
+  (LIVE):
 
-  Тому критерій не «греп порожній», а **кожен збіг пояснений**: у
-  продакшн-файлі збіг — це провал завжди; у `*.test.ts` він припустимий лише
-  коли значення самоочевидно фальшиве (`Fake`, `Example`, нулі) і потрапляє в
-  код лише через `vi.stubEnv`. Усе це перевіряється механічно:
-
-  ```bash
-  SECRET='(xox[abp]-[A-Za-z0-9-]{6,}|sk-[A-Za-z0-9-]{10,}|ghp_[A-Za-z0-9]{10,}|bot[0-9]{6,}:[A-Za-z0-9_-]{10,}|Bearer [A-Za-z0-9._~+/=-]{10,})'
-  grep -nE  "$SECRET" app/src/integrations/*.ts | grep -v '\.test\.ts:'   # порожньо
-  grep -hoE "$SECRET" app/src/integrations/*.test.ts \
-    | grep -viE 'fake|example|dummy|0000'                               # порожньо
-  grep -nE  "$SECRET" app/src/integrations/*.test.ts | grep -v 'vi\.stubEnv('  # порожньо
+  ```
+  $ bash docs/check-secrets.sh
+    ok  app/src/integrations/telegram-notify.test.ts: 1234567890:AAFakeTokenForTestsOnly000000
+  $ echo $?
+  0
   ```
 
-  **Перша версія цієї перевірки була вакуумною** — і я додав її саме як
-  виправлення попереднього зауваження. Фільтр стояв на весь рядок виводу
-  `grep -n`, а рядок починається з імені файлу: `…telegram-notify.test.ts:62:…`.
-  `test` є в імені кожного тесту, тож фільтр відкидав будь-який збіг. Вставка
-  в тест змінної зі справжнім на вигляд Slack-токеном (`xoxb-`, цифри, літери):
-  стара команда порожня, нова падає двома рядками (значення не фальшиве, і воно
-  поза `vi.stubEnv`). Повного рядка тут немає: коли він був, GitHub push
-  protection заблокував пуш, прийнявши цей приклад за справжній секрет. Справжній на вигляд токен *усередині* `vi.stubEnv` нова теж
-  ловить: фільтр дивиться на значення, а не на рядок, у якому є «stub».
+  Скрипт, а не однорядкові `grep`, тому що ця перевірка **тричі** виглядала
+  правильною й не працювала — і двічі з цих трьох я вносив її сам як
+  виправлення попереднього зауваження. Перша версія фільтрувала рядок виводу,
+  а в ньому завжди є `test` з імені файлу — тож мовчала навіть на справжньому
+  на вигляд токені. Друга вважала `0000` ознакою фальшивості, не бачила
+  Telegram-токена без префікса `bot` і перевіряла «через `vi.stubEnv`» по
+  рядку. Подробиці кожної — у [`docs/check-commands.md`](check-commands.md).
+  Кожна стала негативним прогоном, який відтворюється з репозиторію (LIVE):
+
+  ```
+  $ bash docs/check-secrets.sh --self-test
+    ok   exit=0  чисте дерево
+    ok   exit=1  Telegram-токен без bot у модулі
+    ok   exit=1  справжній на вигляд токен у змінній тесту
+    ok   exit=1  токен із 0000 у vi.stubEnv
+    ok   exit=0  фальшивий у багаторядковому vi.stubEnv
+    ok   exit=1  вшитий фальшивий + коментар vi.stubEnv(
+    ok   exit=0  одинарні лапки у vi.stubEnv
+    ok   exit=1  справжній на вигляд у коментарі
+  ```
 
 ### Ітерація команд (v1 → v2 → v3)
 
@@ -661,16 +662,26 @@ protect-core: заблоковано — запис у `app/src/core/log.ts` (Ed
   Ядро при цьому змінюється.
 
   Закрито на вході, а не на виході: `.git/` тепер у переліку захищених тек, тож
-  сам `pre-commit` записати не можна. Разом із ним заблоковано **запис**
-  `core.hooksPath` — і `git config core.hooksPath /tmp/h`, і разовий
-  `git -c core.hooksPath=/tmp/h commit`, — інакше хуки просто переносяться в
-  `/tmp/h`, і захист `.git/hooks/` нічого не важить.
+  сам `pre-commit` записати не можна. Разом із ним заблоковано будь-яку **зміну**
+  `core.hooksPath` — інакше хуки просто переносяться в `/tmp/h`, і захист
+  `.git/hooks/` нічого не важить.
 
-  Спершу заборона стояла на будь-яку згадку `core.hooksPath` і блокувала заразом
-  `git config --get core.hooksPath` — тобто не давала навіть подивитись, куди
-  вказують хуки. Читання нічого не змінює, а вартовий, що заважає перевіряти
-  налаштування, буде вимкнений. Тепер блокуються лише форми з `=` або зі
-  значенням після ключа; `--get` проходить, і обидва випадки є в перевірці.
+  Ця заборона переписувалась тричі, і щоразу за тією ж схемою, що й решта
+  хука. Спершу вона стояла на будь-яку згадку ключа й блокувала заразом
+  `git config --get core.hooksPath` — не давала навіть подивитись, куди
+  вказують хуки. Потім я звузив її до «ключ і значення після нього» — і
+  пропустив форми запису без значення: `--unset`, `--unset-all`,
+  `--remove-section core`. Тобто зробив той самий deny-list, що вже двічі
+  програв у цьому хуку.
+
+  Тепер навпаки: дозволене лише **доведене читання** —
+  `git config [--global|--local] [--get|--get-all|--get-regexp] core.hooksPath`.
+  Решта, що зачіпає ключ або секцію `core`, — запис: встановлення, разовий
+  `git -c core.hooksPath=… commit`, `--config-env=…`, змінні
+  `GIT_CONFIG_KEY_n`, `--unset`, `--remove-section`, `--rename-section`,
+  `--edit`, а також `sed -i`/`>>` у конфіг напряму. Згадка ключа в
+  повідомленні коміту чи в `grep` — не запис: хук дивиться лише на глобальні
+  опції git **перед** підкомандою й на саму `config`, а не на текст після неї.
 
   **Чому не заблокував `git commit` і `git push`, як пропонувало рев'ю.** Це
   закрило б ланцюг на виході — і заразом усю роботу: кожен коміт, включно з
@@ -691,7 +702,7 @@ protect-core: заблоковано — запис у `app/src/core/log.ts` (Ed
   замість пропуску».
 - **Не блокує читання** захищених файлів — заборонено лише запис.
 
-### Таблиця істинності хука — 62 проби
+### Таблиця істинності хука — 71 проба
 
 Запускається з кореня репозиторію, нічого не змінює:
 
@@ -705,7 +716,8 @@ probe () { printf '{"cwd":"%s","hook_event_name":"PreToolUse","tool_name":"%s","
 | **2** | `Edit app/src/core/log.ts` · абсолютний шлях у core · `integrations/../core/types.ts` · `APP/SRC/CORE/log.ts` · симлінк у core · `app/scripts/core.lock.json` · `materials/ab-task.md` · `.coderabbit.yaml` · `.github/pull_request_template.md` · `NotebookEdit` у core · `MultiEdit`, де в core лише один із двох файлів · `Bash … --write-lock` · нерозбірний stdin · `tool_input` не об'єкт (рядок / `null` / масив) · payload не об'єкт |
 | **2** | `cd app/src/core && echo x > log.ts` · `cd app/src/core && rm log.ts` · `cd app/scripts && sed -i … check-rules.mjs` · `cd .claude && rm settings.json` · `cd app/src && cd core && rm log.ts` · `cd $V && rm log.ts` |
 | **2** | `Edit .git/hooks/pre-commit` · `echo x > .git/hooks/pre-commit` · `git config core.hooksPath /tmp/h` · `git -c core.hooksPath=/tmp/h commit` · `rm -rf .git` |
-| **0** | `git config --get core.hooksPath` · `git config --get core.hooksPath` у пайпі |
+| **2** | `git config --unset core.hooksPath` · `git config --unset-all core.hooksPath` · `git config --remove-section core` · `git config --edit` · `git --config-env=core.hooksPath=H commit` · `GIT_CONFIG_KEY_0=core.hooksPath … git commit` |
+| **0** | `git config --get core.hooksPath` · `git config --get core.hooksPath` у пайпі · `git config core.hooksPath` · `git commit -m "…core.hooksPath…"` · `git -c commit.gpgsign=false commit` |
 | **0** | `git commit -m "… .claude/rules/ …"` · `git push origin …` |
 | **2** | `git config --file app/src/core/log.ts …` · `git stash push app/src/core/log.ts` · `git archive -o app/src/core/x.tar` · `git worktree add .claude/wt` |
 | **0** | `git add -A` · `git diff --stat … -- app/src/core` · `git status --short -- app/src/core` · `git checkout -- app` |
