@@ -80,7 +80,12 @@ const READ_ONLY_GIT = new Set([
 // спрацювання на легітимних читаннях і все одно не ловить усі обхідні шляхи.
 const BASH_BLOCKLIST = [
   {
-    re: /\bcore\.hooksPath\b/i,
+    // Лише форми ЗАПИСУ: `core.hooksPath=…` (у т.ч. `git -c core.hooksPath=… commit`,
+    // що запускає хуки з іншої теки одразу) і `core.hooksPath <значення>`.
+    // Читання — `git config --get core.hooksPath` — нічого не змінює й має
+    // проходити: вартовий, що блокує перевірку налаштувань, буде вимкнений.
+    // `[^;|&\s]` — щоб `--get core.hooksPath | cat` не вважалось присвоєнням.
+    re: /\bcore\.hooksPath(?:\s*=|\s+[^;|&\s])/i,
     why: "core.hooksPath переносить git-хуки в іншу теку, тобто дає запустити довільний код повз захист .git/hooks/: сам git-хук виконується дочірнім процесом, для якого PreToolUse не спрацьовує",
   },
   {

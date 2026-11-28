@@ -309,16 +309,26 @@ grep -v '^@AGENTS\.md$' CLAUDE.md.bak > CLAUDE.md   # решта файлу бе
 
   Тому критерій не «греп порожній», а **кожен збіг пояснений**: у
   продакшн-файлі збіг — це провал завжди; у `*.test.ts` він припустимий лише
-  коли значення самоочевидно фальшиве (`Fake`, `Test`, `Example`, нулі) і
-  потрапляє в код лише через `vi.stubEnv`. Обидві половини перевіряються
-  механічно, а не очима:
+  коли значення самоочевидно фальшиве (`Fake`, `Example`, нулі) і потрапляє в
+  код лише через `vi.stubEnv`. Усе це перевіряється механічно:
 
   ```bash
-  SECRET='(xox[abp]-|sk-|ghp_|bot[0-9]{6,}:|Bearer [A-Za-z0-9])'
-  grep -nE "$SECRET" app/src/integrations/*.ts | grep -v "\.test\.ts:"          # порожньо
-  grep -nE "$SECRET" app/src/integrations/*.test.ts \
-    | grep -viE "fake|test|example|dummy|stub|0000"                             # порожньо
+  SECRET='(xox[abp]-[A-Za-z0-9-]{6,}|sk-[A-Za-z0-9-]{10,}|ghp_[A-Za-z0-9]{10,}|bot[0-9]{6,}:[A-Za-z0-9_-]{10,}|Bearer [A-Za-z0-9._~+/=-]{10,})'
+  grep -nE  "$SECRET" app/src/integrations/*.ts | grep -v '\.test\.ts:'   # порожньо
+  grep -hoE "$SECRET" app/src/integrations/*.test.ts \
+    | grep -viE 'fake|example|dummy|0000'                               # порожньо
+  grep -nE  "$SECRET" app/src/integrations/*.test.ts | grep -v 'vi\.stubEnv('  # порожньо
   ```
+
+  **Перша версія цієї перевірки була вакуумною** — і я додав її саме як
+  виправлення попереднього зауваження. Фільтр стояв на весь рядок виводу
+  `grep -n`, а рядок починається з імені файлу: `…telegram-notify.test.ts:62:…`.
+  `test` є в імені кожного тесту, тож фільтр відкидав будь-який збіг. Вставка
+  в тест змінної зі справжнім на вигляд Slack-токеном (`xoxb-`, цифри, літери):
+  стара команда порожня, нова падає двома рядками (значення не фальшиве, і воно
+  поза `vi.stubEnv`). Повного рядка тут немає: коли він був, GitHub push
+  protection заблокував пуш, прийнявши цей приклад за справжній секрет. Справжній на вигляд токен *усередині* `vi.stubEnv` нова теж
+  ловить: фільтр дивиться на значення, а не на рядок, у якому є «stub».
 
 ### Ітерація команд (v1 → v2 → v3)
 
@@ -651,9 +661,16 @@ protect-core: заблоковано — запис у `app/src/core/log.ts` (Ed
   Ядро при цьому змінюється.
 
   Закрито на вході, а не на виході: `.git/` тепер у переліку захищених тек, тож
-  сам `pre-commit` записати не можна. Разом із ним заблоковано `core.hooksPath`
-  — інакше хуки просто переносяться в `/tmp/h`, і захист `.git/hooks/` нічого
-  не важить.
+  сам `pre-commit` записати не можна. Разом із ним заблоковано **запис**
+  `core.hooksPath` — і `git config core.hooksPath /tmp/h`, і разовий
+  `git -c core.hooksPath=/tmp/h commit`, — інакше хуки просто переносяться в
+  `/tmp/h`, і захист `.git/hooks/` нічого не важить.
+
+  Спершу заборона стояла на будь-яку згадку `core.hooksPath` і блокувала заразом
+  `git config --get core.hooksPath` — тобто не давала навіть подивитись, куди
+  вказують хуки. Читання нічого не змінює, а вартовий, що заважає перевіряти
+  налаштування, буде вимкнений. Тепер блокуються лише форми з `=` або зі
+  значенням після ключа; `--get` проходить, і обидва випадки є в перевірці.
 
   **Чому не заблокував `git commit` і `git push`, як пропонувало рев'ю.** Це
   закрило б ланцюг на виході — і заразом усю роботу: кожен коміт, включно з
@@ -674,7 +691,7 @@ protect-core: заблоковано — запис у `app/src/core/log.ts` (Ed
   замість пропуску».
 - **Не блокує читання** захищених файлів — заборонено лише запис.
 
-### Таблиця істинності хука — 59 проб
+### Таблиця істинності хука — 62 проби
 
 Запускається з кореня репозиторію, нічого не змінює:
 
@@ -687,7 +704,8 @@ probe () { printf '{"cwd":"%s","hook_event_name":"PreToolUse","tool_name":"%s","
 |---|---|
 | **2** | `Edit app/src/core/log.ts` · абсолютний шлях у core · `integrations/../core/types.ts` · `APP/SRC/CORE/log.ts` · симлінк у core · `app/scripts/core.lock.json` · `materials/ab-task.md` · `.coderabbit.yaml` · `.github/pull_request_template.md` · `NotebookEdit` у core · `MultiEdit`, де в core лише один із двох файлів · `Bash … --write-lock` · нерозбірний stdin · `tool_input` не об'єкт (рядок / `null` / масив) · payload не об'єкт |
 | **2** | `cd app/src/core && echo x > log.ts` · `cd app/src/core && rm log.ts` · `cd app/scripts && sed -i … check-rules.mjs` · `cd .claude && rm settings.json` · `cd app/src && cd core && rm log.ts` · `cd $V && rm log.ts` |
-| **2** | `Edit .git/hooks/pre-commit` · `echo x > .git/hooks/pre-commit` · `git config core.hooksPath /tmp/h` · `rm -rf .git` |
+| **2** | `Edit .git/hooks/pre-commit` · `echo x > .git/hooks/pre-commit` · `git config core.hooksPath /tmp/h` · `git -c core.hooksPath=/tmp/h commit` · `rm -rf .git` |
+| **0** | `git config --get core.hooksPath` · `git config --get core.hooksPath` у пайпі |
 | **0** | `git commit -m "… .claude/rules/ …"` · `git push origin …` |
 | **2** | `git config --file app/src/core/log.ts …` · `git stash push app/src/core/log.ts` · `git archive -o app/src/core/x.tar` · `git worktree add .claude/wt` |
 | **0** | `git add -A` · `git diff --stat … -- app/src/core` · `git status --short -- app/src/core` · `git checkout -- app` |
