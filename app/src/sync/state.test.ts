@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { isRecord, parseJson } from "../core/parse.js";
 import { loadState, saveState } from "./state.js";
 
 describe("loadState", () => {
@@ -109,7 +110,10 @@ describe("saveState", () => {
         value: { lastSyncedAt: canonical },
       });
       // І на диску теж саме канонічне значення, а не те, що прийшло.
-      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ lastSyncedAt: canonical });
+      expect(parseJson(readFileSync(path, "utf8"), isRecord, "state-file")).toEqual({
+        ok: true,
+        value: { lastSyncedAt: canonical },
+      });
     }
   });
 

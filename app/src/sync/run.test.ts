@@ -2,6 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../core/log.js";
+import { isRecord, parseJson } from "../core/parse.js";
 import type { Integration, Lead } from "../core/types.js";
 import { runSync } from "./run.js";
 
@@ -34,7 +36,7 @@ let dir: string;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "lead-sync-"));
-  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(log, "info").mockImplementation(() => {});
 });
 
 afterEach(() => {
@@ -50,7 +52,10 @@ describe("runSync", () => {
     const report = await runSync(leads, [recordingIntegration(sent)], statePath);
 
     expect(report).toEqual({ ok: true, value: { pending: 3, delivered: 3, failed: 0 } });
-    expect(JSON.parse(readFileSync(statePath, "utf8"))).toEqual({ lastSyncedAt: "2026-09-10T08:00:00.000Z" });
+    expect(parseJson(readFileSync(statePath, "utf8"), isRecord, "sync-state")).toEqual({
+      ok: true,
+      value: { lastSyncedAt: "2026-09-10T08:00:00.000Z" },
+    });
   });
 
   it("розсилає лише ліди, новіші за збережений стан", async () => {
@@ -69,7 +74,7 @@ describe("runSync", () => {
     const sent: string[] = [];
     const statePath = join(dir, "sync-state.json");
     writeFileSync(statePath, '{"lastSync');
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(log, "error").mockImplementation(() => {});
 
     const report = await runSync(leads, [recordingIntegration(sent)], statePath);
 
@@ -82,7 +87,7 @@ describe("runSync", () => {
   it("скасований прогін не виглядає як порожній успішний", async () => {
     const statePath = join(dir, "sync-state.json");
     writeFileSync(statePath, '{"lastSync');
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(log, "error").mockImplementation(() => {});
 
     const aborted = await runSync(leads, [recordingIntegration([])], statePath);
     const idle = await runSync([], [recordingIntegration([])], join(dir, "fresh.json"));
@@ -97,7 +102,7 @@ describe("runSync", () => {
   it("лід із нерозбірним createdAt скасовує прогін, а не розсилається вічно", async () => {
     const statePath = join(dir, "sync-state.json");
     const bad = [makeLead("ld_bad", "not-a-date")];
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(log, "error").mockImplementation(() => {});
 
     const sent: string[] = [];
     const first = await runSync(bad, [recordingIntegration(sent)], statePath);
@@ -114,7 +119,7 @@ describe("runSync", () => {
 
   it("один зіпсований лід не дає розіслати решту наполовину", async () => {
     const statePath = join(dir, "sync-state.json");
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(log, "error").mockImplementation(() => {});
     const mixed = [...leads, makeLead("ld_bad", "not-a-date")];
 
     const sent: string[] = [];
