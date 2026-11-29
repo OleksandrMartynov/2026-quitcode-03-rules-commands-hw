@@ -305,18 +305,22 @@ grep -v '^@AGENTS\.md$' CLAUDE.md.bak > CLAUDE.md   # решта файлу бе
 
   ```
   $ bash docs/check-secrets.sh
+    --  app/src/integrations/index.ts: тесту немає, значень у тесті перевіряти нічого
     ok  app/src/integrations/telegram-notify.test.ts: 1234567890:AAFakeTokenForTestsOnly000000
   $ echo $?
   0
   ```
 
-  Скрипт, а не однорядкові `grep`, тому що ця перевірка **тричі** виглядала
-  правильною й не працювала — і двічі з цих трьох я вносив її сам як
-  виправлення попереднього зауваження. Перша версія фільтрувала рядок виводу,
-  а в ньому завжди є `test` з імені файлу — тож мовчала навіть на справжньому
-  на вигляд токені. Друга вважала `0000` ознакою фальшивості, не бачила
+  Скрипт, а не однорядкові `grep`, тому що ця перевірка **чотири рази**
+  виглядала правильною й не працювала — і три з чотирьох версій я вносив сам
+  як виправлення попереднього зауваження. Перша фільтрувала рядок виводу, а в
+  ньому завжди є `test` з імені файлу, — тож мовчала навіть на справжньому на
+  вигляд токені. Друга вважала `0000` ознакою фальшивості, не бачила
   Telegram-токена без префікса `bot` і перевіряла «через `vi.stubEnv`» по
-  рядку. Подробиці кожної — у [`docs/check-commands.md`](check-commands.md).
+  рядку. Третя (вже скрипт) на імені з друкарською помилкою чи без `perl`
+  нічого не сканувала й повертала 0, а AC обіцяв, що вона ловить «будь-який
+  токен», хоча Slack webhook URL вона не бачила. Подробиці кожної — у
+  [`docs/check-commands.md`](check-commands.md).
   Кожна стала негативним прогоном, який відтворюється з репозиторію (LIVE):
 
   ```
@@ -329,6 +333,11 @@ grep -v '^@AGENTS\.md$' CLAUDE.md.bak > CLAUDE.md   # решта файлу бе
     ok   exit=1  вшитий фальшивий + коментар vi.stubEnv(
     ok   exit=0  одинарні лапки у vi.stubEnv
     ok   exit=1  справжній на вигляд у коментарі
+    ok   exit=1  Slack webhook URL у модулі
+    ok   exit=0  один модуль, ім'я правильне
+    ok   exit=2  ім'я з друкарською помилкою
+    ok   exit=2  модуль без тесту
+    ok   exit=2  немає perl
   ```
 
 ### Ітерація команд (v1 → v2 → v3)
@@ -696,13 +705,38 @@ protect-core: заблоковано — запис у `app/src/core/log.ts` (Ed
   виклику інструмента: процес, запущений раніше, або аліас у шелі. Це та сама
   межа, що названа вище, — просто тепер видно, наскільки довгим буває ланцюг.
 
+- **«Read-only верб» ще не означає «read-only команду».** Перелік доведено
+  безпечних вербів вирішував за самим вербом, а в кількох із них є режим
+  запису:
+
+  ```bash
+  sed --in-place s/a/b/ app/src/core/types.ts     # раніше exit=0
+  sed -i.bak …  /  sed -ni …  /  sed --in …       # раніше exit=0
+  sort -o app/src/core/log.ts /tmp/x              # раніше exit=0
+  uniq /tmp/x app/src/core/log.ts                 # раніше exit=0
+  awk -i inplace … / awk 'BEGIN{system(…)}'       # раніше exit=0
+  find … -fprint … · yq -i … · xxd IN OUT · tree -o …
+  ```
+
+  Рев'ю назвало лише `sed`, але причина одна для всіх, тож і виправлення одне:
+  функція `writesViaOptions` знає режими запису кожного такого верба й
+  використовується в усіх трьох місцях, де раніше стояла окрема перевірка
+  `tokens.includes("-i")`. Для `sed` розбір повний: `-i`, `-iSUFFIX`, BSD `-I`,
+  групи коротких опцій (`-ni`, `-Ei`, але не `-es/i/x/`, де `i` — частина
+  скрипту після `-e`), `--in-place[=SUFFIX]` і однозначні префікси на кшталт
+  `--in`, які приймає `getopt_long`.
+
+  Хибне спрацювання тут дешеве: воно має значення лише тоді, коли команда
+  згадує захищений шлях. `sed -n 1,10p app/src/core/log.ts`, `sort`, `uniq -c`,
+  `awk '{print}'`, `find -name`, `xxd FILE`, `tree` по `core/` проходять.
+
 - **Чого все одно не гарантує:** хук — не інтерпретатор шелу. Base64, кодування
   в аргументі, запис із процесу, вже запущеного раніше, лишаються поза ним.
   Межа тут не «усе покрито», а «дешеві обходи закриті, а невідоме блокується
   замість пропуску».
 - **Не блокує читання** захищених файлів — заборонено лише запис.
 
-### Таблиця істинності хука — 71 проба
+### Таблиця істинності хука — 93 проби
 
 Запускається з кореня репозиторію, нічого не змінює:
 
@@ -723,6 +757,8 @@ probe () { printf '{"cwd":"%s","hook_event_name":"PreToolUse","tool_name":"%s","
 | **0** | `git add -A` · `git diff --stat … -- app/src/core` · `git status --short -- app/src/core` · `git checkout -- app` |
 | **2** | `python3 - <<PY … io.open(".claude/settings.json","w") … PY` · `node -e "…app/src/core/log.ts…"` · `python3 -c "…materials/error-log.txt…"` |
 | **0** | `git commit -m "… .claude/rules/ …"` · `echo див. app/src/core/log.ts` · `python3 - <<PY … docs/verification.md … PY` |
+| **2** | `sed --in-place … app/src/core/types.ts` · `sed -i.bak …` · `sed -ni …` · `sed -Ei …` · `sed --in …` · `sed -I .bak …` · `sort -o app/src/core/log.ts` · `uniq /tmp/x app/src/core/log.ts` · `awk -i inplace …` · `awk BEGIN{system(…)}` · `find … -fprint app/src/core/x` · `yq -i … app/src/core/x.yaml` · `xxd /tmp/x app/src/core/log.ts` · `tree -o app/src/core/x` |
+| **0** | `sed -n 1,10p app/src/core/log.ts` · `sed -es/i/x/ app/src/core/log.ts` · `sort app/src/core/log.ts` · `uniq -c app/src/core/log.ts` · `awk {print} app/src/core/log.ts` · `find app/src/core -name *.ts` · `xxd app/src/core/log.ts` · `tree app/src/core` |
 | **2** | `dd of=app/src/core/log.ts` · `tar --file=app/src/core/x.tar` · `cd app/src/core && dd of=log.ts` · `echo x>app/src/core/log.ts` (без пробілу) |
 | **0** | `app/src/sync/state.ts` · **`app/src/core-helpers/x.ts`** (пастка на префікс) · `sheets-append.ts` · `docs/verification.md` · `Bash npm test` · `Bash grep -rn fetch app/src/core` · `Read` у core · `Grep` по core · `Edit` без поля шляху · `Edit` зовсім без `tool_input` · порожній stdin |
 | **0** | `cd app && npm test` · `cd app/src/core && cat log.ts` (читання) · `cd $TMPDIR && rm foo.txt` |

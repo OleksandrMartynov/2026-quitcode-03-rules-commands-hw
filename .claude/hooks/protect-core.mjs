@@ -101,6 +101,63 @@ function isGitConfigRead(tokens) {
   return args.length === 1 || (getForm && args.length === 2);
 }
 
+// `sed` пише у файл не лише з `-i`. GNU і BSD sed приймають `-i`, `-iSUFFIX`,
+// `-I`, групи коротких опцій (`-ni`, `-Ei`), `--in-place[=SUFFIX]` і будь-який
+// однозначний префікс довгої опції (`--in`, `--i` — getopt_long). Перевірка
+// точного токена `-i` пропускала решту, і `sed --in-place … app/src/core/x`
+// вважався читанням.
+function sedInPlace(tokens) {
+  for (const t of tokens.slice(1)) {
+    if (t === "--") break;
+    if (t.startsWith("--")) {
+      const name = t.slice(2).split("=")[0];
+      if (name && "in-place".startsWith(name)) return true; // єдина довга опція sed на «i»
+      continue;
+    }
+    if (t.startsWith("-") && t.length > 1) {
+      for (const c of t.slice(1)) {
+        if (c === "i" || c === "I") return true;
+        if ("efl".includes(c)) break; // далі — аргумент -e/-f/-l, а не прапорці
+      }
+    }
+  }
+  return false;
+}
+
+// Верби з READ_ONLY_BASH, у яких є режим запису через опції чи аргументи.
+// Без цього «доведено read-only» вирішувалось за самим вербом, і
+// `sort -o app/src/core/x`, `uniq IN app/src/core/x`, `awk -i inplace`,
+// `find -fprint` проходили як читання. Хибне спрацювання тут коштує мало:
+// воно має значення лише тоді, коли команда згадує захищений шлях.
+function writesViaOptions(tokens) {
+  const [v, ...rest] = tokens;
+  const pos = rest.filter((t) => !t.startsWith("-"));
+  const joined = rest.join(" ");
+  switch (v) {
+    case "sed":
+      return sedInPlace(tokens);
+    case "awk":
+    case "gawk":
+      return rest.some((t) => t === "-i" || t.startsWith("--include") || t === "inplace") ||
+        /system\s*\(|\bgetline\b/.test(joined);
+    case "sort":
+      return rest.some((t) => t.startsWith("--o") || /^-[^-]*o/.test(t));
+    case "uniq":
+    case "xxd":
+      return pos.length >= 2; // другий позиційний аргумент — файл виводу
+    case "yq":
+      return rest.some((t) => t.startsWith("--inplace") || /^-[^-]*i/.test(t));
+    case "tree":
+      return rest.some((t) => /^-o/.test(t));
+    case "find":
+      return rest.some((t) => /^-(?:fprint0?|fprintf|fls|delete|exec|execdir|ok|okdir)$/.test(t));
+    case "rg":
+      return rest.some((t) => t.startsWith("--pre")); // --pre запускає довільну команду
+    default:
+      return false;
+  }
+}
+
 function changesHooksConfig(part, raw, tokens) {
   // 1. Конфіг з оточення: `GIT_CONFIG_KEY_0=core.hooksPath …`, `GIT_CONFIG_PARAMETERS`.
   if (raw.some((t) => /^GIT_CONFIG_(?:KEY_\d+|PARAMETERS)=.*hookspath/i.test(t))) return true;
@@ -110,7 +167,7 @@ function changesHooksConfig(part, raw, tokens) {
     // Не git — правка конфігу напряму (`>> ~/.gitconfig`, `sed -i`). Ключ там
     // може стояти у вигляді INI, без `core.`, тож шукаємо саме `hooksPath`.
     if (!/hookspath/i.test(part)) return false;
-    const readOnly = READ_ONLY_BASH.has(v) && !(v === "sed" && tokens.includes("-i")) && !/>/.test(part);
+    const readOnly = READ_ONLY_BASH.has(v) && !writesViaOptions(tokens) && !/>/.test(part);
     return !readOnly;
   }
 
@@ -463,7 +520,7 @@ try {
       // mv тут, а не серед «лише призначення»: перенесення з core ВИДАЛЯЄ
       // джерело, тобто змінює захищену зону так само, як запис у неї.
       const writesAllArgs = /^(?:tee|rm|mv|truncate|dd|chmod|chown|patch)$/.test(tokens[0]) ||
-        (tokens[0] === "sed" && tokens.includes("-i")) ||
+        (tokens[0] === "sed" && sedInPlace(tokens)) ||
         (tokens[0] === "git" && tokens[1] === "apply");
       // Пише лише в ОСТАННІЙ аргумент — призначення.
       const writesLastArg = /^(?:cp|ln|install)$/.test(tokens[0]);
@@ -489,7 +546,7 @@ try {
       // для них дозволу немає навіть попри те, що базовий верб у списку.
       const verb = tokens[0];
       const mutatingForm =
-        (verb === "sed" && tokens.includes("-i")) ||
+        writesViaOptions(tokens) ||
         (verb === "node" && tokens.includes("-e")) ||
         (verb === "npm" && tokens.includes("install")) ||
         (verb === "git" && !READ_ONLY_GIT.has((tokens[1] ?? "").replace(/^-+/, "") || "help"));
