@@ -324,14 +324,55 @@ function sedAnalyze(script) {
 // `cd` може не вдатися: `cd app/src/core; cd /нема; touch new.ts` створює файл
 // у core, бо другий `cd` упав, а `;` виконує далі. Тому нову базу ДОДАЄМО до
 // наявних, а не замінюємо ними, і перевіряємо шлях від усіх. Невідома тека
-// (`cd $X`) лишається невідомою до кінця: пізніший `cd` теж міг не вдатися.
+// (`cd $X`, `popd`, `cd -`) лишається невідомою до кінця: пізніший `cd` теж
+// міг не вдатися. `pushd` зсуває теку так само, як `cd`.
+const CD_VERBS = new Set(["cd", "pushd", "popd"]);
+// Кожен `cd` щонайбільше потроює кількість баз (стара, логічна, фізична), тож
+// 25 переходів — це вже мільйони шляхів і хук, що не відповідає. Межу
+// перевищено — блокуємо, а не відкидаємо бази мовчки.
+const MAX_BASES = 256;
+
+// `cd -P` (чи `set -P`) спершу розкриває симлінки, а вже потім `..`:
+// `cd -P /tmp/core-link/..`, де core-link → app/src/core, веде в app/src, а
+// не в /tmp. resolve() згортає `..` текстово, тому фізичну ціль рахуємо окремо.
+function physicalCd(base, target) {
+  let cur = isAbsolute(target) ? "/" : base;
+  for (const part of target.split("/")) {
+    if (part === "" || part === ".") continue;
+    cur = part === ".." ? dirname(realish(cur)) : resolve(cur, part);
+  }
+  return realish(cur);
+}
+
 function applyCd(state, tokens) {
-  const target = tokens.slice(1).find((t) => !t.startsWith("-"));
-  if (!target || target === "-" || /[$`~*?]/.test(target)) {
+  if (tokens[0] === "popd") { state.cwdUnknown = true; return; }
+  let i = 1;
+  while (i < tokens.length && /^-[LPe@]+$/.test(tokens[i])) i++;
+  if (tokens[i] === "--") i++;
+  const target = tokens[i];
+  if (!target || target === "-" || /^[+-]\d/.test(target) || /[$`~*?]/.test(target)) {
     state.cwdUnknown = true;
     return;
   }
-  state.bases = [...new Set([...state.bases, ...state.bases.map((b) => resolve(b, target))])];
+  // CDPATH: `CDPATH=app/src cd core` веде в app/src/core, хоча `core` від
+  // поточної теки нікуди не резолвиться. Шлях без `/`, `./`, `../` на початку
+  // за наявності CDPATH — невідома тека.
+  if (state.cdpath && !/^(?:\/|\.\.?(?:\/|$))/.test(target)) {
+    state.cwdUnknown = true;
+    return;
+  }
+  const next = new Set(state.bases);
+  for (const b of state.bases) {
+    next.add(resolve(b, target));
+    next.add(physicalCd(b, target));
+    if (next.size > MAX_BASES) {
+      deny(
+        `забагато можливих робочих тек після \`${tokens[0]}\` (понад ${MAX_BASES})`,
+        "хук не може перевірити кожну, а пропустити неперевірене не може",
+      );
+    }
+  }
+  state.bases = [...next];
 }
 
 // Усі теки-предки захищених зон у репозиторії, разом із коренем: від них
@@ -372,13 +413,11 @@ function removalSources(tokens) {
   const [v, ...rest] = tokens;
   const pos = (arr) => arr.filter((t) => !t.startsWith("-"));
   if (/^(?:rm|rmdir|unlink|chmod|chown|chgrp)$/.test(v)) return pos(rest);
-  const hasT = (arr) => arr.some((t) => t === "-t" || t.startsWith("--target-directory") || /^-[^-]*t/.test(t));
-  // mv: призначення — останній аргумент (або -t); перенести ЩОСЬ у `app/` можна.
-  if (v === "mv") return hasT(rest) ? pos(rest) : pos(rest).slice(0, -1);
-  if (v === "git" && (rest[0] === "rm" || rest[0] === "mv")) {
-    const p = pos(rest.slice(1));
-    return rest[0] === "mv" && !hasT(rest) ? p.slice(0, -1) : p;
-  }
+  // mv: призначення — останній аргумент або значення `-t`, і до джерел воно не
+  // входить: `mv -t app /tmp/readme.txt` переносить ЩОСЬ у `app/`, і це можна.
+  if (v === "mv") return splitTarget(tokens).sources;
+  if (v === "git" && rest[0] === "mv") return splitTarget(rest).sources;
+  if (v === "git" && rest[0] === "rm") return pos(rest.slice(1));
   if (v === "find" && rest.some((t) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(t))) {
     const end = rest.findIndex((t) => /^[-(!]/.test(t));
     const starts = end < 0 ? rest : rest.slice(0, end);
@@ -387,16 +426,60 @@ function removalSources(tokens) {
   return [];
 }
 
-/** Ціль cp/ln/install: значення `-t`/`--target-directory`, інакше останній аргумент. */
-function copyTarget(tokens) {
+// Короткі опції зі значенням: у групі `-gstaff` після `g` усе — значення, а не
+// `-t`. Без цього `install -gstaff /tmp/x app/src/core/x` брав би за ціль `aff`.
+const VALUE_SHORT = { cp: "St", mv: "St", ln: "St", install: "gmoSt" };
+const VALUE_LONG = ["suffix", "mode", "owner", "group", "strip-program"];
+
+/**
+ * Ціль і джерела cp/ln/install/mv: ціль — значення `-t`/`--target-directory`
+ * (GNU приймає й скорочення `--target`), інакше останній позиційний аргумент.
+ */
+function splitTarget(tokens) {
+  const vopts = VALUE_SHORT[tokens[0]] ?? "";
   const rest = tokens.slice(1);
+  const pos = [];
+  let target = null;
+  let operands = false;
   for (let i = 0; i < rest.length; i++) {
     const t = rest[i];
-    if (t === "-t" || t === "--target-directory") return rest[i + 1] ?? "";
-    if (t.startsWith("--target-directory=")) return t.slice("--target-directory=".length);
-    if (/^-[^-]*t/.test(t)) return t.slice(t.indexOf("t") + 1) || rest[i + 1] || "";
+    if (operands || !t.startsWith("-") || t === "-") { pos.push(t); continue; }
+    if (t === "--") { operands = true; continue; }
+    if (t.startsWith("--")) {
+      const eq = t.indexOf("=");
+      const name = t.slice(2, eq < 0 ? undefined : eq);
+      const value = () => (eq < 0 ? rest[++i] ?? "" : t.slice(eq + 1));
+      if (name && "target-directory".startsWith(name)) target = value();
+      else if (eq < 0 && name && VALUE_LONG.some((o) => o.startsWith(name))) i++;
+      continue;
+    }
+    for (let j = 1; j < t.length; j++) {
+      if (!vopts.includes(t[j])) continue;
+      const val = t.slice(j + 1) || rest[++i] || "";
+      if (t[j] === "t") target = val;
+      break;
+    }
   }
-  return tokens[tokens.length - 1];
+  if (target === null) target = pos.length > 1 ? pos.pop() : "";
+  return { target, sources: pos };
+}
+
+/**
+ * Куди РЕАЛЬНО ляже файл. Якщо ціль — тека, cp/mv/ln/install доклеюють ім'я
+ * джерела: `cp /tmp/app/package.json app/` перезаписує `app/package.json`,
+ * хоча сама ціль `app/` у зоні не лежить. Тека ціль чи ні, статично не знати,
+ * тож перевіряємо обидва варіанти. `install -d` створює теки з усіх аргументів;
+ * `ln -s /x/y` з одним аргументом створює `./y`.
+ */
+function landingPaths(tokens) {
+  const v = tokens[0];
+  const rest = tokens.slice(1);
+  if (v === "install" && rest.some((t) => t === "--directory" || /^-[^-]*d/.test(t))) {
+    return rest.filter((t) => !t.startsWith("-"));
+  }
+  const { target, sources } = splitTarget(tokens);
+  if (!target) return v === "ln" ? sources.map((s) => basename(s)) : [];
+  return [target, ...sources.map((s) => `${target.replace(/\/+$/, "")}/${basename(s)}`)];
 }
 
 /**
@@ -577,7 +660,7 @@ const READ_ONLY_BASH = new Set([
   "ls", "dir", "tree", "find", "stat", "file", "du", "wc", "basename", "dirname",
   "diff", "cmp", "md5", "md5sum", "shasum", "sha256sum", "cksum",
   "sort", "uniq", "cut", "tr", "column", "jq", "yq", "awk", "sed", "echo", "printf",
-  "cd", "pwd", "true", "false", "test", "which", "type", "git",
+  "cd", "pushd", "popd", "pwd", "true", "false", "test", "which", "type", "git",
   // node/npm/npx/python свідомо ВІДСУТНІ: вони виконують довільний код, тож
   // `node script.js app/src/core/x` читанням не є. На команди без захищеного
   // шляху (`cd app && npm test`) це не впливає — там нема чого захищати.
@@ -780,6 +863,8 @@ try {
     // бази несемо через цикл, а не беремо з payload на кожному кроці.
     let bases = [REPO_ROOT, cwd];
     let cwdUnknown = false;
+    // CDPATH з оточення чи заданий у самій команді (див. applyCd).
+    const cdpath = Boolean(process.env.CDPATH) || /\bCDPATH\b/.test(cmd);
 
     // sed зі сценарієм, що пише чи виконує (див. sedAnalyze). Окремий прохід
     // по сирій команді: межі сценарію видно лише з лапками. `cd` відстежуємо
@@ -790,8 +875,8 @@ try {
       let sedCwdUnknown = false;
       for (const words of shellCommands(cmd)) {
         const { tokens: sw } = stripWrappers(words);
-        if (sw[0] === "cd") {
-          const st = { bases: sedBases, cwdUnknown: sedCwdUnknown };
+        if (CD_VERBS.has(sw[0])) {
+          const st = { bases: sedBases, cwdUnknown: sedCwdUnknown, cdpath };
           applyCd(st, sw);
           sedBases = st.bases;
           sedCwdUnknown = st.cwdUnknown;
@@ -901,11 +986,14 @@ try {
       // Пише лише в ОСТАННІЙ аргумент — призначення.
       const writesLastArg = /^(?:cp|ln|install)$/.test(tokens[0]);
 
+      // Плюс куди файл ляже насправді: `cp x app/` пише в `app/x` (landingPaths).
+      const moves = tokens[0] === "mv" ? landingPaths(tokens)
+        : tokens[0] === "git" && tokens[1] === "mv" ? landingPaths(tokens.slice(1)) : [];
       const targets = writesAllArgs
-        ? tokens.slice(1)
+        ? [...tokens.slice(1), ...moves]
         : writesLastArg
-          ? [copyTarget(tokens)] // `cp -t app/src/core x` — ціль не остання
-          : [];
+          ? landingPaths(tokens) // `cp -t app/src/core x` — ціль не остання
+          : moves;
 
       for (const token of targets) {
         const hit = hitFor(token, bases, cwdUnknown);
@@ -923,7 +1011,7 @@ try {
       // app/src/core/*, хоча сама ціль `app/` у зоні не лежить.
       const recursiveCopy = writesLastArg &&
         tokens.some((t) => /^--(?:recursive|archive)$/.test(t) || /^-[^-]*[rRa]/.test(t));
-      for (const token of [...removalSources(tokens), ...(recursiveCopy ? [copyTarget(tokens)] : [])]) {
+      for (const token of [...removalSources(tokens), ...(recursiveCopy ? [splitTarget(tokens).target] : [])]) {
         const hit = coversProtected(token, bases, cwdUnknown);
         if (hit) {
           deny(
@@ -968,7 +1056,8 @@ try {
       // Для доведеного читання (`cat`, `grep`, `git diff`, `echo`) скану немає
       // — інакше блокувалося б і згадування шляху в повідомленні коміту.
       // cp/ln/install теж без скану: їхню ціль (з `-t` чи останню) вище
-      // перевірено точно, а решта аргументів — джерела, тобто читання.
+      // перевірено точно (разом з ім'ям джерела в теці-цілі), а решта
+      // аргументів — джерела, тобто читання.
       // Інакше `cp app/src/core/log.ts /tmp/copy.ts` блокувався б даремно.
       if (!provablyReadOnly && !writesLastArg) {
         const low = part.toLowerCase();
@@ -987,8 +1076,8 @@ try {
       // (а від старої теж: `cd` міг не вдатися).
       // Без цього `cd app/src/core && rm log.ts` проходив: `log.ts` від кореня
       // репозиторію не захищений, а що воно означає після `cd`, хук не бачив.
-      if (verb === "cd") {
-        const st = { bases, cwdUnknown };
+      if (CD_VERBS.has(verb)) {
+        const st = { bases, cwdUnknown, cdpath };
         applyCd(st, tokens); // див. applyCd: `cd` може не вдатися
         bases = st.bases;
         cwdUnknown = st.cwdUnknown;

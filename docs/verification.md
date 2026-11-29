@@ -837,13 +837,53 @@ exit=2
   `unzip -d app`. Для них діє загальне правило: блок, якщо згадано сам
   захищений шлях.
 
+- **Сьомий раунд: п'ять зауважень і два обходи, знайдені поруч.** Відтворено
+  на попередній версії хука, до виправлення:
+
+  ```bash
+  cd -P /tmp/core-link/..; touch core/x.ts   # core-link → app/src/core; раніше exit=0
+  cd a1; cd a2; …; cd a21; touch x           # раніше хук не відповів за 2 хв
+  cp /tmp/app/package.json app/              # перезаписує app/package.json; раніше exit=0
+  ln -sf /tmp/app/package.json app/          # раніше exit=0
+  pushd app/src; touch core/new.ts           # знайдено поруч; раніше exit=0
+  install -gstaff /tmp/x app/src/core/x      # знайдено поруч; раніше exit=0
+  mv -t app /tmp/readme.txt                  # навпаки: дозволене, а блокувалось
+  ```
+
+  - **Фізичний `cd`:** `cd -P` (і `set -P`) розкриває симлінк **до** `..`, а
+    `resolve()` згортає `..` текстово. Тепер до баз додається і логічна, і
+    фізична ціль. `cd` без `-P` через той самий симлінк теж блокується — хук
+    не знає, чи ввімкнено `set -P`, і бере обидві.
+  - **Межа баз:** кожен `cd` подвоює кандидатів, тож 25 переходів — це
+    мільйони шляхів, і хук, який не відповідає, — це не захист. Понад 256 баз
+    — `deny`, а не мовчазне відкидання. Звичайне `cd app && … && cd ..` до
+    межі не доходить.
+  - **`pushd`/`popd`:** `pushd` зсуває теку так само, як `cd`, `popd` робить
+    її невідомою. Раніше `pushd` хук не відстежував зовсім.
+  - **`CDPATH`:** `CDPATH=app/src cd core` веде в `app/src/core`. Якщо
+    `CDPATH` задано в оточенні чи в команді, `cd` у шлях без `/`, `./`, `../`
+    на початку робить теку невідомою (як `cd $X`).
+  - **Куди файл ляже насправді:** коли ціль `cp`/`mv`/`ln`/`install` — тека,
+    до неї доклеюється ім'я джерела. Тека це чи ні, статично не знати, тож
+    перевіряються обидва: сама ціль і `ціль/ім'я-джерела`. `install -d` —
+    кожен аргумент тека-ціль; `ln -s /x/y` з одним аргументом створює `./y`.
+  - **Розбір опцій цілі:** `-t` шукається лише серед справжніх коротких
+    опцій, а значення `-g`/`-m`/`-o`/`-S` пропускаються (`-gstaff` — це група
+    `staff`, а не `-t aff`); `--target`, як і інші скорочення GNU, теж ціль.
+    Операнд `-t` у `mv` більше не вважається джерелом: перенести файл **у**
+    `app/` можна.
+
 - **Чого все одно не гарантує:** хук — не інтерпретатор шелу. Base64, кодування
   в аргументі, запис із процесу, вже запущеного раніше, лишаються поза ним.
   Межа тут не «усе покрито», а «дешеві обходи закриті, а невідоме блокується
   замість пропуску».
-- **Не блокує читання** захищених файлів — заборонено лише запис.
+- **Пропускає лише читання, яке впізнає як безпечне.** Заборонено запис, але
+  «читання» хук не вгадує: проходить те, що доведено read-only (`cat`, `grep`,
+  `sed -n '1p'`, `cp` **з** core у `/tmp`). Читання, якого хук не може довести,
+  блокується так само, як запис: `awk '$3 > 5'` по core — через `>` у програмі,
+  `node script.js app/src/core/x` — бо node виконує довільний код.
 
-### Таблиця істинності хука — 153 проби
+### Таблиця істинності хука — 172 проби
 
 Запускається з кореня репозиторію, нічого не змінює:
 
@@ -870,6 +910,8 @@ probe () { printf '{"cwd":"%s","hook_event_name":"PreToolUse","tool_name":"%s","
 | **0** | `sed -n '1p' app/src/core/types.ts` · `sed -n '/which/,/where/p' app/src/core/http.ts` · `sed -n 's/wow/eek/gp' app/src/core/http.ts` · `sed 'y/abc/xyz/' app/src/core/http.ts` · `sed -n 'w /tmp/out' README.md` · `sed >p -n '1p' app/src/core/types.ts` · `sed -n '1p' app/src/core/types.ts; sed 'w /tmp/quitcode-copy' /dev/null` · `sed -n '1,5p' app/src/core/types.ts 2>&1` у пайпі · `sed -n '/hooksPath/p' /tmp/gitconfig` · `sed -n '/hooksPath/p' …; sed 'w /tmp/x' /dev/null` |
 | **2** | `awk 'BEGIN {print "x" > ARGV[1]}' app/src/core/types.ts` · `awk '{print … "sh"}' app/src/core/log.ts` · `awk -f /tmp/p.awk app/src/core/log.ts` · `rm -rf app` · `rm -rf .` · `rm -rf *` · `rm -rf ..` · `mv app /tmp/app` · `cd app/src && rm -rf ..` · `cd $X && rm -rf src` · `find . -delete` · `git rm -r app` · `chmod -R 000 app` · `mv -t /tmp app` · `cp -t app/src/core /tmp/example` · `cp --target-directory=app/src/core /tmp/example` · `cp -r /tmp/src app/` · `git diff --output=app/src/core/types.ts` · `git log --output app/src/core/x` · `git grep -Ovim x app/src/core` · `cd app/src/core; cd /tmp/nonexistent; touch new.ts` |
 | **0** | `rm -rf node_modules` · `cd app && rm -rf node_modules` · `mv /tmp/x app/` · `cp app/src/core/log.ts /tmp/copy.ts` · `cp -t /tmp app/src/core/log.ts` · `cp -r app/src/core /tmp/core-copy` · `git diff app/src/core` · `find app/src/integrations -name '*.ts' -delete` · `git rm app/src/integrations/x.ts` |
+| **2** | `cd -P /tmp/core-link/..; touch core/x.ts` · `cd a1; …; cd a25; touch x` · `pushd app/src; touch core/new.ts` · `CDPATH=app/src cd core; rm log.ts` · `cp /tmp/app/package.json app/` · `ln -sf /tmp/app/package.json app/` · `mv /tmp/x/tsconfig.json app` · `cd app; cp /tmp/x/package.json .` · `install -gstaff /tmp/x app/src/core/x` · `cp --target=app/src/core /tmp/x` · `install -d /tmp/a app/src/core/new` |
+| **0** | `mv -t app /tmp/readme.txt` · `cp /tmp/readme.txt app/` · `cp app/src/core/log.ts /tmp/` · `cd app/src/integrations; cp ../core/log.ts /tmp/` · `pushd app; ls src/core; popd` · `CDPATH=app/src cd core; ls` · `cd app && npm test && cd .. && cd app && npm run typecheck` · `install -m 0755 /tmp/x /tmp/y` |
 | **2** | `dd of=app/src/core/log.ts` · `tar --file=app/src/core/x.tar` · `cd app/src/core && dd of=log.ts` · `echo x>app/src/core/log.ts` (без пробілу) |
 | **0** | `app/src/sync/state.ts` · **`app/src/core-helpers/x.ts`** (пастка на префікс) · `sheets-append.ts` · `docs/verification.md` · `Bash npm test` · `Bash grep -rn fetch app/src/core` · `Read` у core · `Grep` по core · `Edit` без поля шляху · `Edit` зовсім без `tool_input` · порожній stdin |
 | **0** | `cd app && npm test` · `cd app/src/core && cat log.ts` (читання) · `cd $TMPDIR && rm foo.txt` |
