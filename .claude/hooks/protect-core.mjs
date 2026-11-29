@@ -356,6 +356,10 @@ function writesViaOptions(tokens) {
   }
 }
 
+const HOOKSPATH_WHY =
+  "core.hooksPath переносить git-хуки в іншу теку, тобто дає запустити довільний код повз захист .git/hooks/: " +
+  "git-хук виконується дочірнім процесом, для якого PreToolUse не спрацьовує. Дозволене лише читання: git config --get core.hooksPath";
+
 function changesHooksConfig(part, raw, tokens) {
   // 1. Конфіг з оточення: `GIT_CONFIG_KEY_0=core.hooksPath …`, `GIT_CONFIG_PARAMETERS`.
   if (raw.some((t) => /^GIT_CONFIG_(?:KEY_\d+|PARAMETERS)=.*hookspath/i.test(t))) return true;
@@ -694,6 +698,14 @@ try {
         const scripts = sedScripts(sw);
         const results = scripts === null ? [{ targets: [], unknown: true }] : scripts.map(sedAnalyze);
         if (!results.some((r) => r.unknown || r.targets.length)) continue;
+        // Сценарій пише чи виконує, а виклик згадує hooksPath: `sed -n
+        // 'w ~/.gitconfig' /tmp/hooksPath-config` переписує глобальний конфіг
+        // git, хоча ціль поза захищеними зонами. changesHooksConfig бачить лише
+        // сегмент без лапок і для sed — тільки -i, тож це рішення — тут, для
+        // цього виклику, як і для решти сценаріїв.
+        if (/hookspath/i.test(sw.join(" "))) {
+          deny(`сценарій sed пише чи виконує, а виклик згадує hooksPath (\`${sw.join(" ").slice(0, 120)}\`)`, HOOKSPATH_WHY);
+        }
         for (const t of results.flatMap((r) => r.targets)) {
           const hit = hitFor(t, sedBases, sedCwdUnknown);
           if (hit) {
@@ -753,11 +765,7 @@ try {
       // Згадка `core.hooksPath` у `grep`/`echo`/повідомленні коміту нічого не
       // змінює; зміна ключа будь-яким шляхом — запис (див. changesHooksConfig).
       if (changesHooksConfig(part, raw, tokens)) {
-        deny(
-          `команда змінює git-налаштування хуків (\`${part.trim().slice(0, 120)}\`)`,
-          "core.hooksPath переносить git-хуки в іншу теку, тобто дає запустити довільний код повз захист .git/hooks/: " +
-            "git-хук виконується дочірнім процесом, для якого PreToolUse не спрацьовує. Дозволене лише читання: git config --get core.hooksPath",
-        );
+        deny(`команда змінює git-налаштування хуків (\`${part.trim().slice(0, 120)}\`)`, HOOKSPATH_WHY);
       }
 
       // Пише в УСІ свої аргументи.
