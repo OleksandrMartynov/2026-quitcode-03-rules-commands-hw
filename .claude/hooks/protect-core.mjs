@@ -124,6 +124,195 @@ function sedInPlace(tokens) {
   return false;
 }
 
+// `sed` пише не лише з `-i`: команди сценарію `w ФАЙЛ`, `W ФАЙЛ` і прапорець
+// `s///w ФАЙЛ` створюють (і обнуляють) файл ще до першого рядка вводу, а `e` і
+// `s///e` виконують шел-команду. Тож `sed -n 'w app/src/core/types.ts' /dev/null`
+// без жодного `-i` знищує захищений файл. Відсутність `-i` нічого не доводить —
+// read-only доводить лише розібраний сценарій.
+//
+// Розбір іде по СИРІЙ команді з урахуванням лапок: у токенах після `unquote`
+// і поділу по пробілах межі сценарію вже не видно (`'1p<перенос>w x'` дає
+// токени `1p`, `w`, `x`, і `1p` виглядав би безпечним сценарієм).
+
+/** Ділить шел-рядок на команди й слова з урахуванням лапок і `\`. */
+function shellCommands(cmd) {
+  const cmds = [];
+  let words = [];
+  let w = null;
+  const pushWord = () => { if (w !== null) { words.push(w); w = null; } };
+  const pushCmd = () => { pushWord(); if (words.length) cmds.push(words); words = []; };
+  for (let i = 0; i < cmd.length; ) {
+    const c = cmd[i];
+    if (c === "'") {
+      const j = cmd.indexOf("'", i + 1);
+      const end = j < 0 ? cmd.length : j;
+      w = (w ?? "") + cmd.slice(i + 1, end);
+      i = end + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      let buf = "";
+      while (j < cmd.length && cmd[j] !== '"') {
+        if (cmd[j] === "\\" && j + 1 < cmd.length && '"\\$`\n'.includes(cmd[j + 1])) {
+          if (cmd[j + 1] !== "\n") buf += cmd[j + 1];
+          j += 2;
+        } else buf += cmd[j++];
+      }
+      w = (w ?? "") + buf;
+      i = j + 1;
+    } else if (c === "\\") {
+      if (cmd[i + 1] !== "\n") w = (w ?? "") + (cmd[i + 1] ?? "");
+      i += 2;
+    } else if (c === " " || c === "\t" || c === "<" || c === ">") {
+      pushWord();
+      i++;
+    } else if (";|&\n()".includes(c)) {
+      pushCmd();
+      i++;
+    } else {
+      w = (w ?? "") + c;
+      i++;
+    }
+  }
+  pushCmd();
+  return cmds;
+}
+
+/** Сценарії виклику sed (`-e`, `--expression`, перший позиційний) або null, якщо джерело невідоме (`-f`). */
+function sedScripts(words) {
+  const scripts = [];
+  const positional = [];
+  let explicit = false;
+  for (let i = 1; i < words.length; i++) {
+    const t = words[i];
+    if (t === "--") { positional.push(...words.slice(i + 1)); break; }
+    if (t.startsWith("--")) {
+      const eq = t.indexOf("=");
+      const name = t.slice(2, eq < 0 ? undefined : eq);
+      const val = eq < 0 ? undefined : t.slice(eq + 1);
+      if (name && "expression".startsWith(name)) {
+        scripts.push(val ?? words[++i] ?? "");
+        explicit = true;
+      } else if (name && "file".startsWith(name)) {
+        return null; // сценарій у файлі — що в ньому, не видно
+      } else if (name && "line-length".startsWith(name) && val === undefined) {
+        i++;
+      }
+      continue;
+    }
+    if (t.startsWith("-") && t.length > 1) {
+      for (let k = 1; k < t.length; k++) {
+        const c = t[k];
+        if (c === "e") {
+          scripts.push(k + 1 < t.length ? t.slice(k + 1) : words[++i] ?? "");
+          explicit = true;
+          break;
+        }
+        if (c === "f") return null;
+        if (c === "l") { if (k + 1 === t.length) i++; break; }
+        if (c === "i") break; // -iSUFFIX: решта токена — суфікс
+      }
+      continue;
+    }
+    positional.push(t);
+  }
+  if (!explicit && positional.length) scripts.push(positional[0]);
+  return scripts;
+}
+
+/**
+ * Розбирає сценарій sed за allow-list команд, що лише читають.
+ * Повертає { targets } — файли, у які пишуть `w`/`W`/`s///w`, — або
+ * { unknown: true }, якщо доведено нічого не вдалось: `e`, `s///e`, `r`,
+ * `a`/`i`/`c`, невідома команда чи незакритий вираз.
+ */
+function sedAnalyze(script) {
+  const targets = [];
+  const n = script.length;
+  let i = 0;
+  const unknown = { targets, unknown: true };
+  const blanks = () => { while (i < n && (script[i] === " " || script[i] === "\t")) i++; };
+  const until = (d) => { // i стоїть після відкривного роздільника
+    while (i < n && script[i] !== d) {
+      if (script[i] === "\\") i++;
+      else if (script[i] === "\n") return false;
+      i++;
+    }
+    if (i >= n) return false;
+    i++;
+    return true;
+  };
+  const address = () => {
+    if (/[0-9]/.test(script[i] ?? "")) { while (/[0-9~]/.test(script[i] ?? "")) i++; return true; }
+    if (script[i] === "$") { i++; return true; }
+    if (script[i] === "/" || script[i] === "\\") {
+      const d = script[i] === "\\" ? script[++i] : "/";
+      if (!d || d === "\n") return null;
+      i++;
+      if (!until(d)) return null;
+      while (/[IM]/.test(script[i] ?? "")) i++;
+      return true;
+    }
+    return false;
+  };
+  const fileName = () => { // до кінця рядка, як у sed
+    const j = script.indexOf("\n", i);
+    const end = j < 0 ? n : j;
+    const name = script.slice(i, end).replace(/^[ \t]+/, "");
+    i = end;
+    return name;
+  };
+  while (i < n) {
+    while (i < n && /[\s;}]/.test(script[i])) i++;
+    if (i >= n) break;
+    if (script[i] === "#") { while (i < n && script[i] !== "\n") i++; continue; } // коментар
+    if (script[i] === ":") { while (i < n && !/[;\n]/.test(script[i])) i++; continue; } // мітка
+    const a = address();
+    if (a === null) return unknown;
+    if (a) {
+      blanks();
+      if (script[i] === ",") {
+        i++;
+        blanks();
+        if (script[i] === "+" || script[i] === "~") { i++; while (/[0-9]/.test(script[i] ?? "")) i++; }
+        else if (address() !== true) return unknown;
+      }
+    }
+    blanks();
+    while (script[i] === "!") { i++; blanks(); }
+    const c = script[i++];
+    if (c !== undefined && "pPdDhHgGxzF=nN{".includes(c)) {
+      // без аргументів
+    } else if (c !== undefined && "qQlL".includes(c)) {
+      blanks();
+      while (/[0-9]/.test(script[i] ?? "")) i++;
+    } else if (c !== undefined && "btT".includes(c)) {
+      while (i < n && !/[;\n}]/.test(script[i])) i++; // мітка
+    } else if (c === "w" || c === "W") {
+      targets.push(fileName());
+      continue;
+    } else if (c === "s" || c === "y") {
+      const d = script[i++];
+      if (!d || d === "\n" || d === "\\") return unknown;
+      if (!until(d) || !until(d)) return unknown;
+      if (c === "s") {
+        while (/[gpiImM0-9]/.test(script[i] ?? "")) i++;
+        if (script[i] === "w") { i++; targets.push(fileName()); continue; }
+        if (script[i] === "e") return unknown;
+      }
+    } else {
+      return unknown; // e, r, R, a, i, c, v і все, чого тут не перелічено
+    }
+    blanks();
+    if (i < n && !/[;\n}#]/.test(script[i])) return unknown;
+  }
+  return { targets, unknown: false };
+}
+
+// Чи є в команді виклик sed, сценарій якого не доведено як read-only.
+// Виставляється в гілці Bash перед розбором сегментів; writesViaOptions
+// на нього спирається, щоб `sed` із таким сценарієм не вважався читанням.
+let sedScriptWrites = false;
+
 // Верби з READ_ONLY_BASH, у яких є режим запису через опції чи аргументи.
 // Без цього «доведено read-only» вирішувалось за самим вербом, і
 // `sort -o app/src/core/x`, `uniq IN app/src/core/x`, `awk -i inplace`,
@@ -135,7 +324,7 @@ function writesViaOptions(tokens) {
   const joined = rest.join(" ");
   switch (v) {
     case "sed":
-      return sedInPlace(tokens);
+      return sedInPlace(tokens) || sedScriptWrites;
     case "awk":
     case "gawk":
       return rest.some((t) => t === "-i" || t.startsWith("--include") || t === "inplace") ||
@@ -476,6 +665,53 @@ try {
     // бази несемо через цикл, а не беремо з payload на кожному кроці.
     let bases = [REPO_ROOT, cwd];
     let cwdUnknown = false;
+
+    // sed зі сценарієм, що пише чи виконує (див. sedAnalyze). Окремий прохід
+    // по сирій команді: межі сценарію видно лише з лапками. `cd` відстежуємо
+    // так само, як у циклі нижче, бо `cd app/src && sed 'w core/x'` — той самий
+    // запис у core.
+    {
+      let sedBases = [REPO_ROOT, cwd];
+      let sedCwdUnknown = false;
+      for (const words of shellCommands(cmd)) {
+        const { tokens: sw } = stripWrappers(words);
+        if (sw[0] === "cd") {
+          const target = sw.slice(1).find((t) => !t.startsWith("-"));
+          if (!target || target === "-" || /[$`~*?]/.test(target)) sedCwdUnknown = true;
+          else { sedBases = sedBases.map((b) => resolve(b, target)); sedCwdUnknown = false; }
+          continue;
+        }
+        if (sw[0] !== "sed") continue;
+        const scripts = sedScripts(sw);
+        const results = scripts === null ? [{ targets: [], unknown: true }] : scripts.map(sedAnalyze);
+        if (!results.some((r) => r.unknown || r.targets.length)) continue;
+        sedScriptWrites = true;
+        for (const t of results.flatMap((r) => r.targets)) {
+          const hit = hitFor(t, sedBases, sedCwdUnknown);
+          if (hit) {
+            deny(
+              `сценарій sed пише у \`${hit.rel}\``,
+              `команди w, W і s///w створюють і обнуляють файл навіть без -i, а \`${hit.zone}\` — захищена зона`,
+            );
+          }
+        }
+        if (results.some((r) => r.unknown)) {
+          const pieces = [...sw.slice(1), ...(scripts ?? []).flatMap((x) => x.split(/[\s;{}!]+/))];
+          const low = sw.join(" ").toLowerCase();
+          const hit = pieces.map((x) => x && hitFor(x, sedBases, sedCwdUnknown)).find(Boolean) ||
+            [...PROTECTED_DIRS, ...PROTECTED_FILES]
+              .filter((z) => low.includes(z.toLowerCase()))
+              .map((z) => ({ rel: z, zone: z }))[0];
+          if (hit) {
+            deny(
+              `сценарій sed не доведено як read-only, а він згадує \`${hit.rel}\``,
+              `e, r, a/i/c, -f чи нерозібраний вираз можуть писати або виконувати команди; ` +
+                `у захищеній зоні \`${hit.zone}\` такі сценарії блокуємо, а не вгадуємо`,
+            );
+          }
+        }
+      }
+    }
 
     for (const part of probe.split(/[;|&]+/)) {
       const raw = part.trim().split(/\s+/).filter(Boolean);
