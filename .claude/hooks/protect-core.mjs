@@ -14,6 +14,7 @@
 // Node, а не bash — щоб працювало і на Windows.
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -320,6 +321,105 @@ function sedAnalyze(script) {
   return { targets, unknown: false };
 }
 
+// `cd` може не вдатися: `cd app/src/core; cd /нема; touch new.ts` створює файл
+// у core, бо другий `cd` упав, а `;` виконує далі. Тому нову базу ДОДАЄМО до
+// наявних, а не замінюємо ними, і перевіряємо шлях від усіх. Невідома тека
+// (`cd $X`) лишається невідомою до кінця: пізніший `cd` теж міг не вдатися.
+function applyCd(state, tokens) {
+  const target = tokens.slice(1).find((t) => !t.startsWith("-"));
+  if (!target || target === "-" || /[$`~*?]/.test(target)) {
+    state.cwdUnknown = true;
+    return;
+  }
+  state.bases = [...new Set([...state.bases, ...state.bases.map((b) => resolve(b, target))])];
+}
+
+// Усі теки-предки захищених зон у репозиторії, разом із коренем: від них
+// рахуємо шлях, коли тека після `cd` невідома.
+const ZONE_ANCESTORS = [
+  ...new Set(
+    [...PROTECTED_DIRS, ...PROTECTED_FILES].flatMap((z) => {
+      const parts = z.replace(/\/$/, "").split("/");
+      return parts.map((_, i) => resolve(REPO_ROOT, ...parts.slice(0, i)));
+    }),
+  ),
+];
+
+/**
+ * Чи охоплює шлях захищену зону ЦІЛКОМ: `rm -rf app`, `mv app /tmp`,
+ * `rm -rf .`, `rm -rf *`, `rm -rf ..` з підтеки. Такий шлях сам у зоні не
+ * лежить, тож classify його не бачить, а видаляє він і core, і scripts.
+ */
+function coversProtected(rawPath, bases, cwdUnknown) {
+  let p = rawPath.replace(/^~(?=\/|$)/, homedir());
+  const glob = p.search(/[*?[]/);
+  if (glob >= 0) p = p.slice(0, glob).replace(/[^/]*$/, "") || "."; // тека до першого шаблону
+  const zones = [...PROTECTED_DIRS.map((d) => d.slice(0, -1)), ...PROTECTED_FILES];
+  const root = realish(REPO_ROOT);
+  for (const base of cwdUnknown ? [...bases, ...ZONE_ANCESTORS] : bases) {
+    const rel = relative(root, realish(resolve(base, p)));
+    const posix = rel.split(sep).join("/").toLowerCase();
+    if (/^\.\.(?:\/\.\.)*$/.test(posix)) return { rel: p, zone: "весь репозиторій" }; // предок кореня
+    if (posix.startsWith("..") || isAbsolute(rel)) continue;
+    const zone = zones.find((z) => posix === "" || z.toLowerCase().startsWith(`${posix}/`));
+    if (zone) return { rel: rel || ".", zone };
+  }
+  return null;
+}
+
+/** Шляхи, які команда видаляє, переносить чи чиї права міняє. */
+function removalSources(tokens) {
+  const [v, ...rest] = tokens;
+  const pos = (arr) => arr.filter((t) => !t.startsWith("-"));
+  if (/^(?:rm|rmdir|unlink|chmod|chown|chgrp)$/.test(v)) return pos(rest);
+  const hasT = (arr) => arr.some((t) => t === "-t" || t.startsWith("--target-directory") || /^-[^-]*t/.test(t));
+  // mv: призначення — останній аргумент (або -t); перенести ЩОСЬ у `app/` можна.
+  if (v === "mv") return hasT(rest) ? pos(rest) : pos(rest).slice(0, -1);
+  if (v === "git" && (rest[0] === "rm" || rest[0] === "mv")) {
+    const p = pos(rest.slice(1));
+    return rest[0] === "mv" && !hasT(rest) ? p.slice(0, -1) : p;
+  }
+  if (v === "find" && rest.some((t) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(t))) {
+    const end = rest.findIndex((t) => /^[-(!]/.test(t));
+    const starts = end < 0 ? rest : rest.slice(0, end);
+    return starts.length ? starts : ["."];
+  }
+  return [];
+}
+
+/** Ціль cp/ln/install: значення `-t`/`--target-directory`, інакше останній аргумент. */
+function copyTarget(tokens) {
+  const rest = tokens.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    const t = rest[i];
+    if (t === "-t" || t === "--target-directory") return rest[i + 1] ?? "";
+    if (t.startsWith("--target-directory=")) return t.slice("--target-directory=".length);
+    if (/^-[^-]*t/.test(t)) return t.slice(t.indexOf("t") + 1) || rest[i + 1] || "";
+  }
+  return tokens[tokens.length - 1];
+}
+
+/**
+ * Програма awk або null, якщо її не видно (`-f`, `--include`, `--load`, `-E`).
+ * `awk 'BEGIN{print "x" > ARGV[1]}' app/src/core/types.ts` пише у файл з
+ * аргументів — опції тут нічого не кажуть, говорить лише програма.
+ */
+function awkProgram(words) {
+  const progs = [];
+  let i = 1;
+  for (; i < words.length; i++) {
+    const t = words[i];
+    if (t === "--") { i++; break; }
+    if (!t.startsWith("-") || t === "-") break;
+    if (/^-(?:f|E|i|l)|^--(?:file|exec|include|load)/.test(t)) return null;
+    if (t === "-e" || t === "--source") { progs.push(words[++i] ?? ""); continue; }
+    if (/^--source=/.test(t)) { progs.push(t.slice(9)); continue; }
+    if (/^-[vF]$/.test(t)) i++; // значення наступним словом
+  }
+  if (!progs.length && i < words.length) progs.push(words[i]);
+  return progs.join("\n");
+}
+
 // Верби з READ_ONLY_BASH, у яких є режим запису через опції чи аргументи.
 // Без цього «доведено read-only» вирішувалось за самим вербом, і
 // `sort -o app/src/core/x`, `uniq IN app/src/core/x`, `awk -i inplace`,
@@ -609,7 +709,9 @@ try {
   try {
     raw = readFileSync(0, "utf8");
   } catch {
-    raw = "";
+    // Помилка читання — не те саме, що порожній stdin: payload міг бути, і
+    // запис у ньому ми не бачили. Порожнім вважаємо лише прочитаний "".
+    deny("не вдалося прочитати stdin хука", "хук не може перевірити ціль запису");
   }
 
   // Порожній stdin — виклику інструмента немає (Claude Code завжди надсилає payload).
@@ -689,9 +791,31 @@ try {
       for (const words of shellCommands(cmd)) {
         const { tokens: sw } = stripWrappers(words);
         if (sw[0] === "cd") {
-          const target = sw.slice(1).find((t) => !t.startsWith("-"));
-          if (!target || target === "-" || /[$`~*?]/.test(target)) sedCwdUnknown = true;
-          else { sedBases = sedBases.map((b) => resolve(b, target)); sedCwdUnknown = false; }
+          const st = { bases: sedBases, cwdUnknown: sedCwdUnknown };
+          applyCd(st, sw);
+          sedBases = st.bases;
+          sedCwdUnknown = st.cwdUnknown;
+          continue;
+        }
+        if (sw[0] === "awk" || sw[0] === "gawk") {
+          // Програма awk пише через `>`, `>>`, `|`, system(), getline з команди.
+          // Повного розбору мови тут немає, тож доведено read-only лише
+          // програму без жодного з цих символів; решта блокується, щойно
+          // виклик згадує захищений шлях (`$3 > 5` — ціна такої обережності).
+          const prog = awkProgram(sw);
+          if (prog !== null && !/[>|]|system|getline|@/.test(prog)) continue;
+          const low = sw.join(" ").toLowerCase();
+          const hit = sw.slice(1).map((x) => hitFor(x, sedBases, sedCwdUnknown)).find(Boolean) ||
+            [...PROTECTED_DIRS, ...PROTECTED_FILES]
+              .filter((z) => low.includes(z.toLowerCase()))
+              .map((z) => ({ rel: z, zone: z }))[0];
+          if (hit) {
+            deny(
+              `програму awk не доведено як read-only, а виклик згадує \`${hit.rel}\``,
+              `\`>\`, \`|\`, system(), getline чи -f дають awk писати у файл або виконувати команди; ` +
+                `у захищеній зоні \`${hit.zone}\` такі програми блокуємо, а не вгадуємо`,
+            );
+          }
           continue;
         }
         if (sw[0] !== "sed") continue;
@@ -780,7 +904,7 @@ try {
       const targets = writesAllArgs
         ? tokens.slice(1)
         : writesLastArg
-          ? tokens.slice(-1)
+          ? [copyTarget(tokens)] // `cp -t app/src/core x` — ціль не остання
           : [];
 
       for (const token of targets) {
@@ -793,6 +917,22 @@ try {
         }
       }
 
+      // Видалення, перенесення чи зміна прав ТЕКИ, що містить захищену зону:
+      // `rm -rf app`, `mv app /tmp`, `rm -rf *`, `find . -delete`. І
+      // рекурсивне копіювання В таку теку: `cp -r /tmp/src app/` перезапише
+      // app/src/core/*, хоча сама ціль `app/` у зоні не лежить.
+      const recursiveCopy = writesLastArg &&
+        tokens.some((t) => /^--(?:recursive|archive)$/.test(t) || /^-[^-]*[rRa]/.test(t));
+      for (const token of [...removalSources(tokens), ...(recursiveCopy ? [copyTarget(tokens)] : [])]) {
+        const hit = coversProtected(token, bases, cwdUnknown);
+        if (hit) {
+          deny(
+            `команда \`${tokens[0]}\` зачіпає \`${hit.rel}\`, а там лежить захищена зона`,
+            `\`${hit.zone}\` видаляється чи переноситься разом із текою-предком (команда: ${cmd.slice(0, 120)})`,
+          );
+        }
+      }
+
       // Backstop. Якщо в команді згадано захищений шлях, а верб не доведено
       // read-only — блокуємо. `sed -i`, `node -e`, `npm install` пишуть, тому
       // для них дозволу немає навіть попри те, що базовий верб у списку.
@@ -801,7 +941,10 @@ try {
         writesViaOptions(tokens) ||
         (verb === "node" && tokens.includes("-e")) ||
         (verb === "npm" && tokens.includes("install")) ||
-        (verb === "git" && !READ_ONLY_GIT.has((tokens[1] ?? "").replace(/^-+/, "") || "help"));
+        (verb === "git" && !READ_ONLY_GIT.has((tokens[1] ?? "").replace(/^-+/, "") || "help")) ||
+        // Read-only підкоманда git із файлом виводу: `git diff --output=F`,
+        // `git log --output F`; `git grep -O<cmd>` запускає команду.
+        (verb === "git" && tokens.some((t) => /^--output(?:=|$)/.test(t) || /^-O/.test(t) || t.startsWith("--open-files-in-pager")));
       const provablyReadOnly = READ_ONLY_BASH.has(verb) && !mutatingForm;
       if (!provablyReadOnly && !writesLastArg) {
         for (const token of tokens.slice(1)) {
@@ -824,7 +967,10 @@ try {
       // read-only, шукаємо захищений префікс ще й підрядком у сирому тексті.
       // Для доведеного читання (`cat`, `grep`, `git diff`, `echo`) скану немає
       // — інакше блокувалося б і згадування шляху в повідомленні коміту.
-      if (!provablyReadOnly) {
+      // cp/ln/install теж без скану: їхню ціль (з `-t` чи останню) вище
+      // перевірено точно, а решта аргументів — джерела, тобто читання.
+      // Інакше `cp app/src/core/log.ts /tmp/copy.ts` блокувався б даремно.
+      if (!provablyReadOnly && !writesLastArg) {
         const low = part.toLowerCase();
         for (const zone of [...PROTECTED_DIRS, ...PROTECTED_FILES]) {
           if (low.includes(zone.toLowerCase())) {
@@ -837,17 +983,15 @@ try {
         }
       }
 
-      // Сегмент був `cd` — далі відносні шляхи рахуються від нової теки.
+      // Сегмент був `cd` — далі відносні шляхи рахуються і від нової теки
+      // (а від старої теж: `cd` міг не вдатися).
       // Без цього `cd app/src/core && rm log.ts` проходив: `log.ts` від кореня
       // репозиторію не захищений, а що воно означає після `cd`, хук не бачив.
       if (verb === "cd") {
-        const target = tokens.slice(1).find((t) => !t.startsWith("-"));
-        if (!target || target === "-" || /[$`~*?]/.test(target)) {
-          cwdUnknown = true; // `cd`, `cd -`, `cd $VAR` — статично не резолвиться
-        } else {
-          bases = bases.map((b) => resolve(b, target));
-          cwdUnknown = false;
-        }
+        const st = { bases, cwdUnknown };
+        applyCd(st, tokens); // див. applyCd: `cd` може не вдатися
+        bases = st.bases;
+        cwdUnknown = st.cwdUnknown;
       }
     }
 

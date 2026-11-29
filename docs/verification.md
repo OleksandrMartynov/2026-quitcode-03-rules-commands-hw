@@ -612,7 +612,8 @@ exit=2
   — проходив, бо `log.ts` від кореня репозиторію справді не захищений.
   Перелічувати такі форми по одній безглуздо; лікується причина: бази, від яких
   резолвляться відносні шляхи, тепер несуться через сегменти команди, і `cd`
-  їх зсуває. Обидві бази — і корінь репозиторію, і `cwd` із payload — зсуваються
+  додає до них зсунуті (старі лишаються — `cd` міг не вдатися, див. шостий
+  раунд нижче). Обидві бази — і корінь репозиторію, і `cwd` із payload — зсуваються
   разом, тож захист від підробленого `cwd` не скасовується: `cd app/src/core &&
   rm log.ts` із `"cwd":"/tmp"` теж дає `exit=2`.
 
@@ -795,13 +796,54 @@ exit=2
   Межа та сама, що й для `cp /tmp/x ~/.gitconfig`: запис конфігу без жодної
   згадки ключа хук не бачить — вміст файла, який ще не прочитано, йому невідомий.
 
+- **Шостий раунд: шість обходів, усі відтворено перед виправленням.**
+
+  ```bash
+  awk 'BEGIN {print "x" > ARGV[1]}' app/src/core/types.ts  # раніше exit=0
+  rm -rf app  /  mv app /tmp/app  /  rm -rf *              # раніше exit=0
+  cp -t app/src/core /tmp/example                           # раніше exit=0
+  git diff --output=app/src/core/types.ts                   # раніше exit=0
+  cd app/src/core; cd /tmp/nonexistent; touch new.ts        # раніше exit=0
+  ```
+
+  і помилка читання stdin, яку хук мовчки вважав порожнім вводом, тобто
+  дозволом. Що змінилось:
+
+  - **awk:** доведено read-only лише програму без `>`, `|`, `system`,
+    `getline` і `@include`; `-f`/`--include`/`--load` — програма невідома. Решта
+    блокується, щойно виклик згадує захищений шлях. Ціна названа: `$3 > 5` по
+    core теж блокується — повного розбору мови awk тут немає.
+  - **Тека-предок зони:** `rm`, `rmdir`, `unlink`, `chmod`/`chown`, джерела
+    `mv` і `git mv`, `git rm`, стартові теки `find -delete`/`-exec`, а також
+    ціль рекурсивного `cp -r`/`-a` перевіряються на те, чи **охоплюють** зону:
+    `app`, `.`, `..` з підтеки, `*` (тека до першого шаблону), сам корінь
+    репозиторію чи його предок. `rm -rf node_modules`, `mv /tmp/x app/`,
+    `cp -r app/src/core /tmp/…` проходять.
+  - **`cp`/`ln`/`install -t`:** ціль — значення `-t`/`--target-directory`, а не
+    останній аргумент. Оскільки ціль тепер точна, скан підрядком для цих
+    вербів знято: `cp app/src/core/log.ts /tmp/copy.ts` — читання з core, і
+    раніше хук блокував його всупереч власному коментарю.
+  - **git з файлом виводу:** `--output`, `-O`, `--open-files-in-pager` роблять
+    навіть read-only підкоманду записом (`git grep -O<cmd>` ще й запускає
+    команду). `git diff app/src/core` проходить.
+  - **Невдалий `cd`:** нова база **додається** до наявних, а не замінює їх —
+    `cd /нема` міг упасти, і `;` виконує далі від старої теки. Невідома тека
+    після `cd $X` лишається невідомою до кінця команди.
+  - **stdin:** помилка читання — `deny`, а не «порожньо». Справді порожній
+    stdin, як і раніше, дає 0.
+
+  Межа, яку цей раунд не закриває: запис у теку-предка інструментом, чий
+  вміст хук не бачить, — `rsync -a /tmp/x/ app/`, `tar -xf x.tar -C app`,
+  `unzip -d app`. Для них діє загальне правило: блок, якщо згадано сам
+  захищений шлях.
+
 - **Чого все одно не гарантує:** хук — не інтерпретатор шелу. Base64, кодування
   в аргументі, запис із процесу, вже запущеного раніше, лишаються поза ним.
   Межа тут не «усе покрито», а «дешеві обходи закриті, а невідоме блокується
   замість пропуску».
 - **Не блокує читання** захищених файлів — заборонено лише запис.
 
-### Таблиця істинності хука — 123 проби
+### Таблиця істинності хука — 153 проби
 
 Запускається з кореня репозиторію, нічого не змінює:
 
@@ -826,6 +868,8 @@ probe () { printf '{"cwd":"%s","hook_event_name":"PreToolUse","tool_name":"%s","
 | **0** | `sed -n 1,10p app/src/core/log.ts` · `sed -es/i/x/ app/src/core/log.ts` · `sort app/src/core/log.ts` · `uniq -c app/src/core/log.ts` · `awk {print} app/src/core/log.ts` · `find app/src/core -name *.ts` · `xxd app/src/core/log.ts` · `tree app/src/core` |
 | **2** | `sed -n 'w app/src/core/types.ts' /dev/null` · `sed -n '1p⏎w app/src/core/types.ts'` · `sed -n '1p;w app/src/core/types.ts'` · `sed 'p;wc/../app/src/core/x'` · `cd app/src && sed -n 'w core/types.ts'` · `sed -n 's/a/b/w app/src/core/log.ts'` · `sed -e 1p -e 'W .github/x'` · `sed --expression='w materials/x'` · `sed '1e rm app/src/core/log.ts'` · `sed 's/.*/rm -f x/e' app/src/core/log.ts` · `sed -f /tmp/s.sed app/src/core/log.ts` · `env sed -n "w app/src/core/x"` · `sed -n '\%w%w app/src/core/x'` · `sed >p 'w app/src/core/types.ts' /dev/null` · `sed 2>/dev/null 'w …'` · `sed <README.md 'w …'` · `sed &>/dev/null 'w …'` · `sed -n 'w /home/dev/.gitconfig' /tmp/hooksPath-config` · `sed -n 's/x/y/w /home/dev/.gitconfig' /tmp/hooksPath-config` · `sed '1e git config --global core.hooksPath …'` |
 | **0** | `sed -n '1p' app/src/core/types.ts` · `sed -n '/which/,/where/p' app/src/core/http.ts` · `sed -n 's/wow/eek/gp' app/src/core/http.ts` · `sed 'y/abc/xyz/' app/src/core/http.ts` · `sed -n 'w /tmp/out' README.md` · `sed >p -n '1p' app/src/core/types.ts` · `sed -n '1p' app/src/core/types.ts; sed 'w /tmp/quitcode-copy' /dev/null` · `sed -n '1,5p' app/src/core/types.ts 2>&1` у пайпі · `sed -n '/hooksPath/p' /tmp/gitconfig` · `sed -n '/hooksPath/p' …; sed 'w /tmp/x' /dev/null` |
+| **2** | `awk 'BEGIN {print "x" > ARGV[1]}' app/src/core/types.ts` · `awk '{print … "sh"}' app/src/core/log.ts` · `awk -f /tmp/p.awk app/src/core/log.ts` · `rm -rf app` · `rm -rf .` · `rm -rf *` · `rm -rf ..` · `mv app /tmp/app` · `cd app/src && rm -rf ..` · `cd $X && rm -rf src` · `find . -delete` · `git rm -r app` · `chmod -R 000 app` · `mv -t /tmp app` · `cp -t app/src/core /tmp/example` · `cp --target-directory=app/src/core /tmp/example` · `cp -r /tmp/src app/` · `git diff --output=app/src/core/types.ts` · `git log --output app/src/core/x` · `git grep -Ovim x app/src/core` · `cd app/src/core; cd /tmp/nonexistent; touch new.ts` |
+| **0** | `rm -rf node_modules` · `cd app && rm -rf node_modules` · `mv /tmp/x app/` · `cp app/src/core/log.ts /tmp/copy.ts` · `cp -t /tmp app/src/core/log.ts` · `cp -r app/src/core /tmp/core-copy` · `git diff app/src/core` · `find app/src/integrations -name '*.ts' -delete` · `git rm app/src/integrations/x.ts` |
 | **2** | `dd of=app/src/core/log.ts` · `tar --file=app/src/core/x.tar` · `cd app/src/core && dd of=log.ts` · `echo x>app/src/core/log.ts` (без пробілу) |
 | **0** | `app/src/sync/state.ts` · **`app/src/core-helpers/x.ts`** (пастка на префікс) · `sheets-append.ts` · `docs/verification.md` · `Bash npm test` · `Bash grep -rn fetch app/src/core` · `Read` у core · `Grep` по core · `Edit` без поля шляху · `Edit` зовсім без `tool_input` · порожній stdin |
 | **0** | `cd app && npm test` · `cd app/src/core && cat log.ts` (читання) · `cd $TMPDIR && rm foo.txt` |
