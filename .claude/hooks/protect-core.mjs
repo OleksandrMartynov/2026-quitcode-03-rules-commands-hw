@@ -699,7 +699,7 @@ try {
         const results = scripts === null ? [{ targets: [], unknown: true }] : scripts.map(sedAnalyze);
         if (!results.some((r) => r.unknown || r.targets.length)) continue;
         // Сценарій пише чи виконує, а виклик згадує hooksPath: `sed -n
-        // 'w ~/.gitconfig' /tmp/hooksPath-config` переписує глобальний конфіг
+        // 'w /home/dev/.gitconfig' /tmp/hooksPath-config` переписує глобальний конфіг
         // git, хоча ціль поза захищеними зонами. changesHooksConfig бачить лише
         // сегмент без лапок і для sed — тільки -i, тож це рішення — тут, для
         // цього виклику, як і для решти сценаріїв.

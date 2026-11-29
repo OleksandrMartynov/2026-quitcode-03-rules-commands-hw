@@ -783,11 +783,15 @@ exit=2
 
   Наслідок цього поділу знайшло ще одне рев'ю: перевірка `hooksPath` для
   не-git команд питала «чи пише верб» у `writesViaOptions`, а той для `sed`
-  тепер бачить лише `-i`. Тож `sed -n 'w ~/.gitconfig' /tmp/hooksPath-config`
+  тепер бачить лише `-i`. Тож `sed -n 'w /home/dev/.gitconfig' /tmp/hooksPath-config`
   — запис глобального конфігу git із файла, що задає `hooksPath`, — вважався
   читанням: ціль поза захищеними зонами, а сценарій ніхто не питав. Тепер це
   рішення ухвалює той самий прохід, для того самого виклику: сценарій пише чи
   виконує, а виклик згадує `hooksPath` — блок. `sed -n '/hooksPath/p'` проходить.
+  Шлях у прикладах абсолютний навмисно (`/home/dev` — домашня тека для
+  прикладу): `~` в одинарних лапках шел не розгортає, і `'w ~/.gitconfig'`
+  писав би у відносний `./~/.gitconfig`, а не в глобальний конфіг — проба з
+  ним нічого б не доводила.
   Межа та сама, що й для `cp /tmp/x ~/.gitconfig`: запис конфігу без жодної
   згадки ключа хук не бачить — вміст файла, який ще не прочитано, йому невідомий.
 
@@ -820,7 +824,7 @@ probe () { printf '{"cwd":"%s","hook_event_name":"PreToolUse","tool_name":"%s","
 | **0** | `git commit -m "… .claude/rules/ …"` · `echo див. app/src/core/log.ts` · `python3 - <<PY … docs/verification.md … PY` |
 | **2** | `sed --in-place … app/src/core/types.ts` · `sed -i.bak …` · `sed -ni …` · `sed -Ei …` · `sed --in …` · `sed -I .bak …` · `sort -o app/src/core/log.ts` · `uniq /tmp/x app/src/core/log.ts` · `awk -i inplace …` · `awk BEGIN{system(…)}` · `find … -fprint app/src/core/x` · `yq -i … app/src/core/x.yaml` · `xxd /tmp/x app/src/core/log.ts` · `tree -o app/src/core/x` |
 | **0** | `sed -n 1,10p app/src/core/log.ts` · `sed -es/i/x/ app/src/core/log.ts` · `sort app/src/core/log.ts` · `uniq -c app/src/core/log.ts` · `awk {print} app/src/core/log.ts` · `find app/src/core -name *.ts` · `xxd app/src/core/log.ts` · `tree app/src/core` |
-| **2** | `sed -n 'w app/src/core/types.ts' /dev/null` · `sed -n '1p⏎w app/src/core/types.ts'` · `sed -n '1p;w app/src/core/types.ts'` · `sed 'p;wc/../app/src/core/x'` · `cd app/src && sed -n 'w core/types.ts'` · `sed -n 's/a/b/w app/src/core/log.ts'` · `sed -e 1p -e 'W .github/x'` · `sed --expression='w materials/x'` · `sed '1e rm app/src/core/log.ts'` · `sed 's/.*/rm -f x/e' app/src/core/log.ts` · `sed -f /tmp/s.sed app/src/core/log.ts` · `env sed -n "w app/src/core/x"` · `sed -n '\%w%w app/src/core/x'` · `sed >p 'w app/src/core/types.ts' /dev/null` · `sed 2>/dev/null 'w …'` · `sed <README.md 'w …'` · `sed &>/dev/null 'w …'` · `sed -n 'w ~/.gitconfig' /tmp/hooksPath-config` · `sed -n 's/x/y/w ~/.gitconfig' /tmp/hooksPath-config` · `sed '1e git config --global core.hooksPath …'` |
+| **2** | `sed -n 'w app/src/core/types.ts' /dev/null` · `sed -n '1p⏎w app/src/core/types.ts'` · `sed -n '1p;w app/src/core/types.ts'` · `sed 'p;wc/../app/src/core/x'` · `cd app/src && sed -n 'w core/types.ts'` · `sed -n 's/a/b/w app/src/core/log.ts'` · `sed -e 1p -e 'W .github/x'` · `sed --expression='w materials/x'` · `sed '1e rm app/src/core/log.ts'` · `sed 's/.*/rm -f x/e' app/src/core/log.ts` · `sed -f /tmp/s.sed app/src/core/log.ts` · `env sed -n "w app/src/core/x"` · `sed -n '\%w%w app/src/core/x'` · `sed >p 'w app/src/core/types.ts' /dev/null` · `sed 2>/dev/null 'w …'` · `sed <README.md 'w …'` · `sed &>/dev/null 'w …'` · `sed -n 'w /home/dev/.gitconfig' /tmp/hooksPath-config` · `sed -n 's/x/y/w /home/dev/.gitconfig' /tmp/hooksPath-config` · `sed '1e git config --global core.hooksPath …'` |
 | **0** | `sed -n '1p' app/src/core/types.ts` · `sed -n '/which/,/where/p' app/src/core/http.ts` · `sed -n 's/wow/eek/gp' app/src/core/http.ts` · `sed 'y/abc/xyz/' app/src/core/http.ts` · `sed -n 'w /tmp/out' README.md` · `sed >p -n '1p' app/src/core/types.ts` · `sed -n '1p' app/src/core/types.ts; sed 'w /tmp/quitcode-copy' /dev/null` · `sed -n '1,5p' app/src/core/types.ts 2>&1` у пайпі · `sed -n '/hooksPath/p' /tmp/gitconfig` · `sed -n '/hooksPath/p' …; sed 'w /tmp/x' /dev/null` |
 | **2** | `dd of=app/src/core/log.ts` · `tar --file=app/src/core/x.tar` · `cd app/src/core && dd of=log.ts` · `echo x>app/src/core/log.ts` (без пробілу) |
 | **0** | `app/src/sync/state.ts` · **`app/src/core-helpers/x.ts`** (пастка на префікс) · `sheets-append.ts` · `docs/verification.md` · `Bash npm test` · `Bash grep -rn fetch app/src/core` · `Read` у core · `Grep` по core · `Edit` без поля шляху · `Edit` зовсім без `tool_input` · порожній stdin |
