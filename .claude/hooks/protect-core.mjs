@@ -139,7 +139,12 @@ function shellCommands(cmd) {
   const cmds = [];
   let words = [];
   let w = null;
-  const pushWord = () => { if (w !== null) { words.push(w); w = null; } };
+  // Операнд перенаправлення (`>p`, `2> f`, `<<EOF`) у argv команди не
+  // потрапляє: `sed >p 'w x' f` запускає sed зі сценарієм `w x`, а не `p`.
+  let skipOperand = false;
+  const pushWord = () => {
+    if (w !== null) { if (skipOperand) skipOperand = false; else words.push(w); w = null; }
+  };
   const pushCmd = () => { pushWord(); if (words.length) cmds.push(words); words = []; };
   for (let i = 0; i < cmd.length; ) {
     const c = cmd[i];
@@ -162,7 +167,14 @@ function shellCommands(cmd) {
     } else if (c === "\\") {
       if (cmd[i + 1] !== "\n") w = (w ?? "") + (cmd[i + 1] ?? "");
       i += 2;
-    } else if (c === " " || c === "\t" || c === "<" || c === ">") {
+    } else if (c === "<" || c === ">" || (c === "&" && cmd[i + 1] === ">")) {
+      // `2>` — номер дескриптора впритул до оператора теж не аргумент.
+      if (w !== null && /^\d+$/.test(w)) w = null;
+      else pushWord();
+      i++;
+      while (i < cmd.length && "<>&|".includes(cmd[i])) i++; // >>, >&, &>, >|, <<, <<<, <>
+      skipOperand = true;
+    } else if (c === " " || c === "\t") {
       pushWord();
       i++;
     } else if (";|&\n()".includes(c)) {
@@ -308,11 +320,6 @@ function sedAnalyze(script) {
   return { targets, unknown: false };
 }
 
-// Чи є в команді виклик sed, сценарій якого не доведено як read-only.
-// Виставляється в гілці Bash перед розбором сегментів; writesViaOptions
-// на нього спирається, щоб `sed` із таким сценарієм не вважався читанням.
-let sedScriptWrites = false;
-
 // Верби з READ_ONLY_BASH, у яких є режим запису через опції чи аргументи.
 // Без цього «доведено read-only» вирішувалось за самим вербом, і
 // `sort -o app/src/core/x`, `uniq IN app/src/core/x`, `awk -i inplace`,
@@ -324,7 +331,9 @@ function writesViaOptions(tokens) {
   const joined = rest.join(" ");
   switch (v) {
     case "sed":
-      return sedInPlace(tokens) || sedScriptWrites;
+      // Сценарій (w/W/e) розбирає окремий прохід по сирій команді — він
+      // рішення й ухвалює, для кожного виклику sed окремо. Тут лише -i.
+      return sedInPlace(tokens);
     case "awk":
     case "gawk":
       return rest.some((t) => t === "-i" || t.startsWith("--include") || t === "inplace") ||
@@ -685,7 +694,6 @@ try {
         const scripts = sedScripts(sw);
         const results = scripts === null ? [{ targets: [], unknown: true }] : scripts.map(sedAnalyze);
         if (!results.some((r) => r.unknown || r.targets.length)) continue;
-        sedScriptWrites = true;
         for (const t of results.flatMap((r) => r.targets)) {
           const hit = hitFor(t, sedBases, sedCwdUnknown);
           if (hit) {
